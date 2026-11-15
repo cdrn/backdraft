@@ -6,9 +6,10 @@ import {
   CHAINS,
   CLIPS_PER_REBALANCE,
   MAKER_ADVERSE_BPS,
+  PERP_TAKER_BPS,
   REBALANCE_FIXED_USD,
 } from "./config.js";
-import { chainOf, isDexVenue } from "./types.js";
+import { chainOf, isDexVenue, isPerpVenue } from "./types.js";
 
 export interface CostBreakdown {
   feeBps: number;
@@ -38,9 +39,20 @@ export function gasUsd(chain: string): number {
 //   inventory    rebalance amortised per clip — unless both legs are on the
 //                same chain (atomic, starts and ends in USDC in one tx)
 //   atomic       builder tip on the dex→dex bundle
+//   basis (→perp) the spot leg is round-tripped (bought now, sold when the
+//                basis closes) and the perp is opened and closed: every fee
+//                and gas counts twice, no rebalance, exit impact lives in the
+//                cell's rebalBps
 export function clipCost(buy: string, sell: string, sizeUsd: number): CostBreakdown {
   let feeBps = 0;
   let gasUsdTotal = 0;
+  if (isPerpVenue(sell)) {
+    const perpFee = 2 * (PERP_TAKER_BPS[sell] ?? 5);
+    if (isDexVenue(buy)) gasUsdTotal += 2 * gasUsd(chainOf(buy));
+    else feeBps += 2 * cexFeeBps(buy);
+    feeBps += perpFee;
+    return { feeBps, gasBps: (gasUsdTotal / sizeUsd) * 10_000, rebalBps: 0, totalBps: feeBps + (gasUsdTotal / sizeUsd) * 10_000 };
+  }
   for (const v of [buy, sell]) {
     if (isDexVenue(v)) gasUsdTotal += gasUsd(chainOf(v));
     else feeBps += cexFeeBps(v);

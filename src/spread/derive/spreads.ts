@@ -1,7 +1,7 @@
 import { MAX_GROSS_BPS } from "../config.js";
 import { clipCost } from "../costs.js";
-import type { Book, Cell, DexQuote, Kind } from "../types.js";
-import { chainOf, isDexVenue, KINDS, kindOf, routeKey } from "../types.js";
+import type { Book, Cell, ChainTick, DexQuote, Kind, PerpMark } from "../types.js";
+import { chainOf, isDexVenue, isPerpVenue, KINDS, kindOf, routeKey } from "../types.js";
 import { buyFrom, sellInto } from "./book.js";
 
 // Board math. For every pair, every ordered (buy venue, sell venue) pair of
@@ -21,11 +21,24 @@ import { buyFrom, sellInto } from "./book.js";
 // and are subtracted here so every cell carries the full decomposition.
 // dex→dex is only computed within one chain: cross-chain isn't atomic, it's
 // the inventory trade with a bridge in the middle, and we don't model that.
+//
+// →perp cells are basis trades: buy the asset (or its wrapper) on the first
+// venue, short the perp at mark. gross = qty × mark / size − 1 is the
+// wrapper/spot discount to the perp; rebalBps carries half the spot round
+// trip as the exit-impact proxy. Funding is not in the cell — it's carry on
+// top, reported from the raw marks.
 
 export interface PairLike {
   pair: string;
   cex: Record<string, string>;
+  perp?: Record<string, string>;
   maxGrossBps?: number;
+}
+
+// Chains whose block timestamp trails the wall clock by more than maxLagMs on
+// this tick. Their quotes are not to be turned into cells.
+export function staleChains(ticks: ChainTick[], maxLagMs: number): Set<string> {
+  return new Set(ticks.filter((t) => t.lagMs > maxLagMs).map((t) => t.chain));
 }
 
 export function computeCells(
@@ -35,6 +48,7 @@ export function computeCells(
   sizes: number[],
   ts: number,
   kinds: Kind[] = KINDS,
+  marks: PerpMark[] = [],
 ): Cell[] {
   const cells: Cell[] = [];
   const want = new Set(kinds);
@@ -43,11 +57,13 @@ export function computeCells(
     const maxGross = p.maxGrossBps ?? MAX_GROSS_BPS;
     const pbooks = books.filter((b) => p.cex[b.venue] === b.symbol);
     const pquotes = quotes.filter((x) => x.pair === p.pair);
+    const pmarks = marks.filter((m) => m.pair === p.pair);
     const dexes = [...new Set(pquotes.map((x) => x.dex))];
-    const venues = [...pbooks.map((b) => b.venue), ...dexes];
+    const venues = [...pbooks.map((b) => b.venue), ...dexes, ...pmarks.map((m) => m.venue)];
 
     // ---- leg helpers ----
     const buyLeg = (venue: string, size: number): number | null => {
+      if (isPerpVenue(venue)) return null; // perps are only ever the hedge leg
       if (isDexVenue(venue)) {
         const q = pquotes.find(
           (x) => x.dex === venue && x.dir === "buy" && Math.abs(x.amountIn - size) <= size * 1e-9,
@@ -58,6 +74,10 @@ export function computeCells(
       return buyFrom(book.asks, size);
     };
     const sellLeg = (venue: string, qty: number): number | null => {
+      if (isPerpVenue(venue)) {
+        const m = pmarks.find((x) => x.venue === venue);
+        return m ? qty * m.mark : null;
+      }
       if (isDexVenue(venue)) {
         const sq = pquotes
           .filter((x) => x.dex === venue && x.dir === "sell" && x.amountIn > 0)
@@ -85,6 +105,13 @@ export function computeCells(
           const grossBps = (usdOut / size - 1) * 10_000;
           if (!Number.isFinite(grossBps) || Math.abs(grossBps) > maxGross) continue;
           const cost = clipCost(buy, sell, size);
+          if (isPerpVenue(sell)) {
+            // exit-impact proxy: half of the spot leg's own round trip now
+            const back = sellLeg(buy, qty);
+            if (back === null) continue;
+            cost.rebalBps = Math.max(0, ((size - back) / size) * 10_000) / 2;
+            cost.totalBps = cost.feeBps + cost.gasBps + cost.rebalBps;
+          }
           const netBps = grossBps - cost.totalBps;
           cells.push({
             ts,

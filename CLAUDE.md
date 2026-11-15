@@ -13,7 +13,7 @@ The scanner/executor/honeypot-detector that this repo started as is retired (`ar
 ## Conventions
 - Never add Co-Authored-By lines on commits or PRs
 - Token/venue addresses are hardcoded and must be verified on-chain (symbol + decimals; a quoter by calling it) before landing — a one-digit typo silently drops a whole pair's cells. They must also be EIP-55 checksummed: viem rejects a wrong-case address, cast doesn't, so a cast-verified address can still yield zero quotes
-- Spread venue ids: CEX = its name (`coinbase`), DEX = `<chain>/<dex>` (`base/aero`); a route is `<pair> <buy>→<sell>`. Kind is derived from which sides are DEXes. dex→dex is computed same-chain only
+- Spread venue ids: CEX = its name (`coinbase`), DEX = `<chain>/<dex>` (`base/aero`), perp = `<name>-perp` (`hl-perp`, hedge leg only); a route is `<pair> <buy>→<sell>`. Kind is derived from the venue ids. dex→dex is computed same-chain only; →perp kinds are basis trades (spot round-tripped, perp opened+closed, exit impact in rebalBps, funding reported separately)
 - Raw observations are the source of truth; cells/episodes/paper entries are derived and must be rebuildable (`npm run <module>:backfill`). Changing a threshold or cost model = backfill, never hand-edit derived tables
 - Cost models are editable tables in `<module>/costs.ts` with pessimal defaults; every knob is env-overridable and documented in `.env.example`
 - A paper entry whose route vanished settles as `null` (unfillable), never as a sentinel number that pollutes the mean
@@ -25,6 +25,7 @@ The scanner/executor/honeypot-detector that this repo started as is retired (`ar
 - Binance.com returns HTTP 451 from US IPs; it's opt-in via `SPREAD_CEX`
 - Arbitrum WETH is `0x82aF…fBab1`; Base WETH is the `0x4200…0006` predeploy; both readable from `QuoterV2.WETH9()`
 - The spread board is red in calm markets at retail fee tiers. That is the finding, not a bug. Set `SPREAD_TAKER_BPS_*` to the real tier before interpreting it
+- Every chain tick records the block number/timestamp from Multicall3; a chain more than `SPREAD_MAX_BLOCK_LAG_MS` behind is marked stale and contributes no cells that tick (raw quotes are still stored). Before this, a stale public RPC in a crash was indistinguishable from DEXes lagging the CEX
 - Spread pool discovery runs on the first tick (and hourly) and takes ~20s; that one tick overruns the 10s poll by design
 - A mid-cap with no cells (DEGEN at $5k) is a pair whose impact exceeds `maxGrossBps`, not a missing pool
 - A persistently positive CEX↔DEX route on one pair is a broken bridge, not an arb, until proven otherwise. AERO's Nov 2026 contract migration read as +250 bps for hours because the old contract kept trading on chain while CEXes priced the new one. Check for token migrations / halted deposits before believing a green cell. Likewise `BTC arbitrum/*→okx` going green for days (Nov 2026) was WBTC trading 10–20 bps under BTC — a wrapper basis, not a venue arb (the cbBTC route on Base stayed red)

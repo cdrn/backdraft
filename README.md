@@ -33,6 +33,8 @@ kinds      dex→cex, cex→dex   the inventory trade
            cex→cex            two books; a control for where the edge lives
 ```
 
+Two basis kinds ride on the same cells: `dex→perp` and `cex→perp` buy the asset (or its wrapper: WBTC on Arbitrum, cbBTC on Base) and short the Hyperliquid perp at mark. Gross is the spot/wrapper discount to the perp; costs are both legs round-tripped plus an exit-impact proxy; funding is reported alongside, not netted. A WBTC discount of 10–20 bps that no venue arb can bridge shows up here as what it is.
+
 Pairs: ETH, BTC (cbBTC / WBTC) on both chains; AERO, VIRTUAL, DEGEN on Base; ARB, LINK, PENDLE, UNI on Arbitrum. Mid-caps are where retail CEX↔DEX arb actually happens — thin pools, lagging books — so they're also where a $5k clip's impact is the whole story. A pair with no pool on a DEX just has no cells there; DEGEN at $5k blows through the sanity bound on every pool, which is its answer. Narrow with `SPREAD_PAIRS`, `SPREAD_DEXES`, `SPREAD_KINDS`.
 
 Pools are discovered at startup and hourly: every (DEX, pair, fee tier) is probed at the smallest and largest clip and only the best tier at each end is quoted per tick, so a tick is ~250 quotes in ~10 chunked `eth_call`s per chain, well inside what the public RPCs tolerate.

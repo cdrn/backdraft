@@ -6,7 +6,9 @@ import {
   EPISODE_CLOSE_BPS,
   EPISODE_OPEN_BPS,
   LATENCY_MS,
+  MAX_BLOCK_LAG_MS,
   PAIRS,
+  PERP_VENUES,
   POLL_INTERVAL_MS,
   RETENTION_DAYS,
   ROLLUP_RETENTION_DAYS,
@@ -16,11 +18,12 @@ import {
 import { mid, trimLevels } from "./derive/book.js";
 import { EpisodeDetector } from "./derive/episodes.js";
 import { PaperLedger } from "./derive/paper.js";
-import { bestPerRoute, computeCells } from "./derive/spreads.js";
+import { bestPerRoute, computeCells, staleChains } from "./derive/spreads.js";
 import { ChainQuoter, type QuoteRequest } from "./quoters/evm.js";
 import type { Store } from "./store.js";
+import { HyperliquidPerps } from "./venues/hyperliquid.js";
 import { buildVenues } from "./venues/index.js";
-import type { Book, DexQuote } from "./types.js";
+import type { Book, ChainTick, DexQuote, PerpMark } from "./types.js";
 
 // Tick order matters: CEX books first (fast, give us the reference mid), then
 // one chunked multicall per chain sized off those mids, then the board. Both
@@ -42,7 +45,10 @@ const BOOK_USD_CAP = 2 * Math.max(...SIZES_USD);
 export class Collector {
   private venues = buildVenues(CEX_VENUES);
   private quoters = CHAINS.map((c) => new ChainQuoter(c, DEXES, PAIRS)).filter((q) => q.dexes.length);
+  private perps = PERP_VENUES.includes("hl") ? new HyperliquidPerps() : null;
   private alert = new SpreadAlert();
+  // last block per chain, for the status endpoint
+  readonly blocks = new Map<string, ChainTick>();
   private detector: EpisodeDetector;
   private paper: PaperLedger;
   readonly health = new Map<string, VenueHealth>();
@@ -60,6 +66,7 @@ export class Collector {
     this.paper = new PaperLedger(store, EPISODE_OPEN_BPS, LATENCY_MS, POLL_INTERVAL_MS * 3);
     for (const v of this.venues) this.health.set(v.name, { name: v.name, ok: false, lastError: null, lastOkTs: null });
     for (const q of this.quoters) this.health.set(q.chain, { name: q.chain, ok: false, lastError: null, lastOkTs: null });
+    if (this.perps) this.health.set(this.perps.name, { name: this.perps.name, ok: false, lastError: null, lastOkTs: null });
     for (const d of DEXES) this.dexQuoteCounts.set(d.id, 0);
     console.log(
       `[spread] venues: ${this.venues.map((v) => v.name).join(",")}  dexes: ${DEXES.map((d) => d.id).join(",")}  ` +
@@ -160,7 +167,25 @@ export class Collector {
     });
     for (const k of this.dexQuoteCounts.keys()) this.dexQuoteCounts.set(k, 0);
     for (const q of quotes) this.dexQuoteCounts.set(q.dex, (this.dexQuoteCounts.get(q.dex) ?? 0) + 1);
+    for (const q of this.quoters) {
+      if (!q.lastBlock) continue;
+      this.blocks.set(q.chain, q.lastBlock);
+      if (q.lastBlock.lagMs > MAX_BLOCK_LAG_MS) this.mark(q.chain, new Error(`stale block: ${Math.round(q.lastBlock.lagMs / 1000)}s behind`));
+    }
     return quotes;
+  }
+
+  private async fetchMarks(): Promise<PerpMark[]> {
+    if (!this.perps) return [];
+    const coins = PAIRS.flatMap((p) => (p.perp?.hl ? [{ pair: p.pair, coin: p.perp.hl }] : []));
+    try {
+      const marks = await this.perps.fetchMarks(coins);
+      this.mark(this.perps.name, null);
+      return marks;
+    } catch (err) {
+      this.mark(this.perps.name, err);
+      return [];
+    }
   }
 
   async tick(): Promise<void> {
@@ -173,17 +198,21 @@ export class Collector {
     this.startedAt = Date.now();
     try {
       await this.maybeDiscover();
-      const books = await this.fetchBooks();
+      const [books, marks] = await Promise.all([this.fetchBooks(), this.fetchMarks()]);
       const quotes = await this.fetchQuotes(books);
       const ts = Date.now();
-      const cells = computeCells(books, quotes, PAIRS, SIZES_USD, ts, ROUTE_KINDS);
-      this.store.insertTick(books, quotes, cells);
+      const chainTicks = this.quoters.flatMap((q) => (q.lastBlock && q.lastBlock.ts >= this.startedAt ? [q.lastBlock] : []));
+      const stale = staleChains(chainTicks, MAX_BLOCK_LAG_MS);
+      const live = stale.size ? quotes.filter((q) => !stale.has(q.chain)) : quotes;
+      const cells = computeCells(books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, marks);
+      this.store.insertTick(books, quotes, cells, chainTicks, marks);
       this.detector.update(cells, ts);
       this.paper.update(cells, ts);
       this.maybePrune();
       const best = [...bestPerRoute(cells).values()].sort((a, b) => b.netBps - a.netBps);
       const top = best.slice(0, 3).map((c) => `${c.route} ${c.netBps >= 0 ? "+" : ""}${c.netBps.toFixed(1)}`).join("  ");
-      console.log(`[spread] ${books.length} books  ${quotes.length} quotes  ${cells.length} cells  best: ${top || "—"}`);
+      const lag = chainTicks.map((t) => `${t.chain} ${(t.lagMs / 1000).toFixed(0)}s`).join(" ");
+      console.log(`[spread] ${books.length} books  ${quotes.length} quotes  ${marks.length} marks  ${cells.length} cells  lag ${lag || "—"}${stale.size ? `  STALE ${[...stale].join(",")}` : ""}  best: ${top || "—"}`);
     } catch (err) {
       console.error(`[spread] tick failed: ${err instanceof Error ? err.message : err}`);
     } finally {

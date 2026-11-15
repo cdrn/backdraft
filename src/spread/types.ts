@@ -32,14 +32,43 @@ export interface DexQuote {
   feeTier: number; // fee (uni-style) or tick spacing (slipstream); 0 = single pool
 }
 
-// Which legs a cell crosses. dex→dex is same-chain and atomic (one tx, no
-// inventory); the other three carry inventory across venues.
-export type Kind = "dex→cex" | "cex→dex" | "dex→dex" | "cex→cex";
-export const KINDS: Kind[] = ["dex→cex", "cex→dex", "dex→dex", "cex→cex"];
+// Block the chain's quotes were taken at, per chain per tick. A public RPC
+// that falls behind during a fast move serves stale pools that look like a
+// DEX lagging the CEX; the lag between wall clock and block timestamp is how
+// we tell the two apart.
+export interface ChainTick {
+  ts: number;
+  chain: string;
+  blockNumber: number;
+  blockTs: number; // ms
+  lagMs: number;
+}
 
-// Venue ids: a CEX is its name ("coinbase"); a DEX is "<chain>/<dex>".
+// One perp mark: the hedge leg of a basis trade (long spot/wrapper, short
+// perp, collect funding while the basis converges).
+export interface PerpMark {
+  ts: number;
+  venue: string; // "hl-perp"
+  pair: string;
+  mark: number;
+  oracle: number;
+  fundingHourly: number; // fraction per hour, positive = longs pay
+}
+
+// Which legs a cell crosses. dex→dex is same-chain and atomic (one tx, no
+// inventory); dex→cex / cex→dex / cex→cex carry inventory across venues;
+// the two →perp kinds are basis trades: buy spot (or a wrapper) on the first
+// venue, short the perp, hold until the basis closes.
+export type Kind = "dex→cex" | "cex→dex" | "dex→dex" | "cex→cex" | "dex→perp" | "cex→perp";
+export const KINDS: Kind[] = ["dex→cex", "cex→dex", "dex→dex", "cex→cex", "dex→perp", "cex→perp"];
+
+// Venue ids: a CEX is its name ("coinbase"); a DEX is "<chain>/<dex>"; a
+// perp venue is "<name>-perp".
 export function isDexVenue(v: string): boolean {
   return v.includes("/");
+}
+export function isPerpVenue(v: string): boolean {
+  return v.endsWith("-perp");
 }
 export function chainOf(dexVenue: string): string {
   return dexVenue.slice(0, dexVenue.indexOf("/"));
@@ -61,7 +90,7 @@ export interface Cell {
   grossBps: number; // (usdOut / usdIn - 1) * 1e4, before outside costs
   feeBps: number; // CEX fee(s)
   gasBps: number; // DEX gas amortised at this size
-  rebalBps: number; // inventory rebalance amortised per clip
+  rebalBps: number; // inventory rebalance amortised per clip; for →perp, the exit impact proxy
   costBps: number;
   netBps: number;
   netUsd: number;
@@ -74,6 +103,7 @@ export function routeKey(pair: string, buy: string, sell: string): string {
 export function kindOf(buy: string, sell: string): Kind {
   const b = isDexVenue(buy);
   const s = isDexVenue(sell);
+  if (isPerpVenue(sell)) return b ? "dex→perp" : "cex→perp";
   if (b && s) return "dex→dex";
   if (b) return "dex→cex";
   if (s) return "cex→dex";

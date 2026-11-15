@@ -108,7 +108,7 @@
     <span class="lbl">window</span>
     <div class="seg" id="seg-days"><button data-v="1">24h</button><button data-v="7" class="on">7d</button><button data-v="30">30d</button></div>
     <span class="lbl">kind</span>
-    <div class="seg" id="seg-kind"><button data-v="all" class="on">all</button><button data-v="dex→cex">dex→cex</button><button data-v="cex→dex">cex→dex</button><button data-v="dex→dex">dex→dex</button><button data-v="cex→cex">cex→cex</button></div>
+    <div class="seg" id="seg-kind"><button data-v="all" class="on">all</button><button data-v="dex→cex">dex→cex</button><button data-v="cex→dex">cex→dex</button><button data-v="dex→dex">dex→dex</button><button data-v="cex→cex">cex→cex</button><button data-v="dex→perp">dex→perp</button><button data-v="cex→perp">cex→perp</button></div>
     <span class="lbl">pair</span>
     <div class="seg" id="seg-pair"><button data-v="all" class="on">all</button></div>
   </div>
@@ -148,11 +148,11 @@ const fmtUsd = (v) => (v==null) ? "—" : (v>=0?"$":"−$")+Math.abs(v).toFixed(
 const fmtDur = (s) => s==null ? "—" : s>=3600 ? (s/3600).toFixed(1)+"h" : s>=120 ? Math.round(s/60)+"m" : Math.round(s)+"s";
 const cap = (s) => s.charAt(0).toUpperCase()+s.slice(1);
 const DEX_LABEL = {uni:"Uni v3",aero:"Aerodrome",pcs:"Pancake",v4:"Uni v4",camelot:"Camelot",sushi:"Sushi"};
-const venueName = (v) => { if (!v.includes("/")) return cap(v); const [chain,dex]=v.split("/"); return `${cap(chain)} ${DEX_LABEL[dex]||dex}`; };
+const venueName = (v) => { if (v.endsWith("-perp")) return v.slice(0,-5).toUpperCase()+" perp"; if (!v.includes("/")) return cap(v); const [chain,dex]=v.split("/"); return `${cap(chain)} ${DEX_LABEL[dex]||dex}`; };
 const splitRoute = (r) => { const sp=r.indexOf(" "); const [buy,sell]=r.slice(sp+1).split("→"); return {pair:r.slice(0,sp),buy,sell}; };
 const prettyRoute = (r) => { const {pair,buy,sell}=splitRoute(r); return `${pair} · ${venueName(buy)} → ${venueName(sell)}`; };
 const kindOfRoute = (r) => { const {buy,sell}=splitRoute(r); const b=buy.includes("/"), s=sell.includes("/"); return b&&s?"dex→dex":b?"dex→cex":s?"cex→dex":"cex→cex"; };
-const kindTag = (k) => `<span class="kind ${k==="dex→dex"?"atomic":""}">${k}${k==="dex→dex"?" · atomic":""}</span>`;
+const kindTag = (k) => `<span class="kind ${k==="dex→dex"?"atomic":""}">${k}${k==="dex→dex"?" · atomic":k.endsWith("perp")?" · basis":""}</span>`;
 let state = { size:null, days:7, kind:"all", pair:"all", status:null, openBps:5 };
 const routeOk = (r) => (state.kind==="all"||kindOfRoute(r)===state.kind) && (state.pair==="all"||splitRoute(r).pair===state.pair);
 
@@ -162,7 +162,9 @@ function renderStatus(s) {
   state.status=s; state.openBps=s.openBps;
   document.getElementById("lat").textContent = (s.latencyMs/1000)+"s";
   document.getElementById("fees").textContent = s.cex.map(c=>`${c.name} ${c.feeBps}bps ${s.exec}`).join(" · ");
-  document.getElementById("health").innerHTML = s.health.map(h=>`<span class="pill ${h.ok?"":"bad"}" title="${h.lastError||"ok"}">${h.name}</span>`).join("")
+  const lagOf = (n) => { const b=(s.blocks||[]).find(x=>x.chain===n); return b?` · ${(b.lagMs/1000).toFixed(0)}s`:""; };
+  const fund = (s.marks||[]).map(m=>`<span class="pill" title="hourly ${(m.fundingHourly*1e4).toFixed(2)} bps, mark ${m.mark}">${m.pair} funding ${(m.fundingApr*100).toFixed(1)}%/yr</span>`).join("");
+  document.getElementById("health").innerHTML = s.health.map(h=>`<span class="pill ${h.ok?"":"bad"}" title="${h.lastError||"ok"}">${h.name}${lagOf(h.name)}</span>`).join("") + fund
     + (s.dexes||[]).map(d=>`<span class="pill dex ${d.quotes?"":"bad"}" title="${d.label} · ${d.quotes} quotes last tick">${d.id}</span>`).join("")
     + `<span>poll ${Math.round(s.pollIntervalMs/1000)}s</span>`;
   const seg=document.getElementById("seg-size");

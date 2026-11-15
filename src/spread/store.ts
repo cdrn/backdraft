@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import type { Episode } from "./derive/episodes.js";
 import type { PaperEntry, PaperStats } from "./derive/paper.js";
-import type { Book, Cell, DexQuote, Kind } from "./types.js";
+import type { Book, Cell, ChainTick, DexQuote, Kind, PerpMark } from "./types.js";
 
 export interface RouteAgg {
   route: string;
@@ -22,6 +22,8 @@ export class Store {
   private db: Database.Database;
   private insBook: Database.Statement;
   private insQuote: Database.Statement;
+  private insChainTick: Database.Statement;
+  private insMark: Database.Statement;
   private insCell: Database.Statement;
   private upHour: Database.Statement;
   private upHist: Database.Statement;
@@ -51,6 +53,14 @@ export class Store {
         fee_tier INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_dex_quotes_ts ON dex_quotes(ts);
+      CREATE TABLE IF NOT EXISTS chain_ticks (
+        ts INTEGER NOT NULL, chain TEXT NOT NULL, block_number INTEGER NOT NULL, block_ts INTEGER NOT NULL, lag_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chain_ticks_ts ON chain_ticks(ts);
+      CREATE TABLE IF NOT EXISTS perp_marks (
+        ts INTEGER NOT NULL, venue TEXT NOT NULL, pair TEXT NOT NULL, mark REAL NOT NULL, oracle REAL NOT NULL, funding_hourly REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_perp_marks_ts ON perp_marks(ts);
     `);
     this.migrate();
     this.db.exec(`
@@ -120,6 +130,12 @@ export class Store {
       `INSERT INTO dex_quotes (ts, chain, dex, pair, dir, amount_in, amount_out, fee_tier)
        VALUES (@ts, @chain, @dex, @pair, @dir, @amountIn, @amountOut, @feeTier)`,
     );
+    this.insChainTick = this.db.prepare(
+      `INSERT INTO chain_ticks (ts, chain, block_number, block_ts, lag_ms) VALUES (@ts, @chain, @blockNumber, @blockTs, @lagMs)`,
+    );
+    this.insMark = this.db.prepare(
+      `INSERT INTO perp_marks (ts, venue, pair, mark, oracle, funding_hourly) VALUES (@ts, @venue, @pair, @mark, @oracle, @fundingHourly)`,
+    );
     this.upHour = this.db.prepare(
       `INSERT INTO cell_hour (route, size, hour, pair, kind, n, pos, max_bps) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
        ON CONFLICT DO UPDATE SET n = n + 1, pos = pos + excluded.pos, max_bps = MAX(max_bps, excluded.max_bps)`,
@@ -187,11 +203,13 @@ export class Store {
     this.upHist.run(c.route, c.size, hour, Math.floor(c.netBps));
   }
 
-  insertTick(books: Book[], quotes: DexQuote[], cells: Cell[]): void {
+  insertTick(books: Book[], quotes: DexQuote[], cells: Cell[], chainTicks: ChainTick[] = [], marks: PerpMark[] = []): void {
     this.db.transaction(() => {
       for (const b of books)
         this.insBook.run(b.ts, b.venue, b.symbol, JSON.stringify(b.bids), JSON.stringify(b.asks));
       for (const q of quotes) this.insQuote.run(q);
+      for (const t of chainTicks) this.insChainTick.run(t);
+      for (const m of marks) this.insMark.run(m);
       for (const c of cells) this.addCell(c);
     })();
   }
@@ -220,7 +238,7 @@ export class Store {
     ).map((r) => r.b);
   }
 
-  rawBetween(fromTs: number, toTs: number): { books: Book[]; quotes: DexQuote[] } {
+  rawBetween(fromTs: number, toTs: number): { books: Book[]; quotes: DexQuote[]; chainTicks: ChainTick[]; marks: PerpMark[] } {
     const books = (
       this.db
         .prepare(`SELECT ts, venue, symbol, bids, asks FROM books WHERE ts >= ? AND ts < ? ORDER BY ts`)
@@ -238,7 +256,13 @@ export class Store {
          FROM dex_quotes WHERE ts >= ? AND ts < ? ORDER BY ts`,
       )
       .all(fromTs, toTs) as DexQuote[];
-    return { books, quotes };
+    const chainTicks = this.db
+      .prepare(`SELECT ts, chain, block_number AS blockNumber, block_ts AS blockTs, lag_ms AS lagMs FROM chain_ticks WHERE ts >= ? AND ts < ?`)
+      .all(fromTs, toTs) as ChainTick[];
+    const marks = this.db
+      .prepare(`SELECT ts, venue, pair, mark, oracle, funding_hourly AS fundingHourly FROM perp_marks WHERE ts >= ? AND ts < ?`)
+      .all(fromTs, toTs) as PerpMark[];
+    return { books, quotes, chainTicks, marks };
   }
 
   // ---- cells ----
@@ -292,6 +316,8 @@ export class Store {
     const h = Math.floor(rollupBeforeTs / Store.HOUR_MS);
     this.db.prepare(`DELETE FROM cell_hour WHERE hour < ?`).run(h);
     this.db.prepare(`DELETE FROM cell_hist WHERE hour < ?`).run(h);
+    this.db.prepare(`DELETE FROM chain_ticks WHERE ts < ?`).run(beforeTs);
+    this.db.prepare(`DELETE FROM perp_marks WHERE ts < ?`).run(beforeTs);
     return {
       books: this.db.prepare(`DELETE FROM books WHERE ts < ?`).run(beforeTs).changes,
       quotes: this.db.prepare(`DELETE FROM dex_quotes WHERE ts < ?`).run(beforeTs).changes,
@@ -349,6 +375,15 @@ export class Store {
       maxBps: h.maxBps,
       currentNetBps: current.get(h.route) ?? null,
     }));
+  }
+
+  latestMarks(): PerpMark[] {
+    return this.db
+      .prepare(
+        `SELECT ts, venue, pair, mark, oracle, funding_hourly AS fundingHourly FROM perp_marks
+         WHERE ts = (SELECT MAX(ts) FROM perp_marks)`,
+      )
+      .all() as PerpMark[];
   }
 
   // Per-route net series at one size: best net per tick.

@@ -59,6 +59,8 @@ export function startServer(store: Store, collector?: Collector): void {
         openEpisodes: store.openEpisodes().length,
         ticks24h: store.tickCount(Date.now() - 86_400_000),
         health: collector ? [...collector.health.values()] : [],
+        blocks: collector ? [...collector.blocks.values()] : [],
+        marks: store.latestMarks().map((m) => ({ ...m, fundingApr: m.fundingHourly * 24 * 365 })),
       });
 
     if (url.pathname === "/" || url.pathname === "/index.html") {

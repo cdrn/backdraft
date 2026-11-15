@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { clipCost } from "../costs.js";
 import type { Book, DexQuote } from "../types.js";
-import { bestPerRoute, computeCells } from "./spreads.js";
+import { bestPerRoute, computeCells, staleChains } from "./spreads.js";
 
 const PAIRS = [{ pair: "ETH", cex: { coinbase: "ETH-USDC", okx: "ETH-USDC" } }];
 const SIZE = 10_000;
@@ -118,4 +118,30 @@ test("bestPerRoute picks the highest net per route", () => {
   );
   const best = bestPerRoute(cells).get("ETH base/uni→coinbase")!;
   assert.equal(best.size, SIZE);
+});
+
+test("→perp basis: gross is the spot discount to mark, both legs round-tripped, exit proxy in rebalBps", () => {
+  const marks = [{ ts: 0, venue: "hl-perp", pair: "ETH", mark: 2020, oracle: 2020, fundingHourly: 0.00001 }];
+  const cells = computeCells([book(1999, 2001)], quotes(2000, SIZE / 2000), PAIRS, [SIZE], 0, ["dex→perp", "cex→perp"], marks);
+  const d = cells.find((c) => c.route === "ETH base/uni→hl-perp")!;
+  const c = cells.find((c) => c.route === "ETH coinbase→hl-perp")!;
+  assert.ok(d && c);
+  assert.equal(d.kind, "dex→perp");
+  assert.equal(c.kind, "cex→perp");
+  assert.equal(d.sellPx, 2020);
+  assert.ok(Math.abs(d.grossBps - ((SIZE / d.buyPx) * 2020 / SIZE - 1) * 1e4) < 1e-6);
+  assert.equal(d.feeBps, 9); // two HL taker legs, no CEX
+  assert.equal(c.feeBps, 2 * clipCost("coinbase", "base/uni", SIZE).feeBps + 9); // CEX fee twice + perp twice
+  assert.ok(d.rebalBps >= 0 && c.rebalBps >= 0);
+  assert.equal(d.costBps, d.feeBps + d.gasBps + d.rebalBps);
+  // a perp is never the buy leg
+  assert.ok(!cells.some((x) => x.buy === "hl-perp"));
+});
+
+test("staleChains flags only chains past the lag bound", () => {
+  const ticks = [
+    { ts: 0, chain: "base", blockNumber: 1, blockTs: 0, lagMs: 2_000 },
+    { ts: 0, chain: "arbitrum", blockNumber: 1, blockTs: 0, lagMs: 45_000 },
+  ];
+  assert.deepEqual([...staleChains(ticks, 30_000)], ["arbitrum"]);
 });

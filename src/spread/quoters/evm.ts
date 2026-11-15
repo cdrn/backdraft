@@ -1,6 +1,6 @@
 import { createPublicClient, http, parseUnits, type PublicClient } from "viem";
 import type { ChainConfig, DexConfig, EvmToken, PairConfig } from "../config.js";
-import type { DexQuote } from "../types.js";
+import type { ChainTick, DexQuote } from "../types.js";
 
 // One quoter per chain, covering every DEX on it. Every
 // dex × pair × direction × size × live-tier quote for a tick is packed into
@@ -124,6 +124,13 @@ const UNIV4_ABI = [
 ] as const;
 
 const ZERO = "0x0000000000000000000000000000000000000000" as const;
+
+// Multicall3's own view functions, appended to every tick's batch so we know
+// which block the quotes came from and how far behind the wall clock it is.
+const MULTICALL3_ABI = [
+  { type: "function", name: "getBlockNumber", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "uint256" }] },
+  { type: "function", name: "getCurrentBlockTimestamp", stateMutability: "view", inputs: [], outputs: [{ name: "", type: "uint256" }] },
+] as const;
 // Canonical V4 tick spacing per fee tier (hookless pools).
 const V4_TICK_SPACING: Record<number, number> = { 100: 1, 500: 10, 3000: 60, 10000: 200 };
 
@@ -193,6 +200,8 @@ export class ChainQuoter {
   // live tiers per `${dex.id}|${pair}`; absent = not yet discovered (try all)
   private live = new Map<string, number[]>();
   discoveredAt = 0;
+  // block the last tick's quotes were taken at (last chunk of the multicall)
+  lastBlock: ChainTick | null = null;
 
   constructor(
     private config: ChainConfig,
@@ -289,15 +298,29 @@ export class ChainQuoter {
     }
     if (calls.length === 0) return [];
 
+    const mc = this.config.chain.contracts?.multicall3?.address;
+    const blockCalls: Contract[] = mc
+      ? [
+          { address: mc, abi: MULTICALL3_ABI, functionName: "getBlockNumber", args: [] },
+          { address: mc, abi: MULTICALL3_ABI, functionName: "getCurrentBlockTimestamp", args: [] },
+        ]
+      : [];
     const results = await this.client.multicall({
-      contracts: calls.map((c) => c.contract),
+      contracts: [...calls.map((c) => c.contract), ...blockCalls],
       allowFailure: true,
       batchSize: this.config.multicallBatchBytes,
     });
 
     const ts = Date.now();
+    if (blockCalls.length) {
+      const [bn, bt] = results.slice(calls.length);
+      if (bn.status === "success" && bt.status === "success") {
+        const blockTs = Number(bt.result as bigint) * 1000;
+        this.lastBlock = { ts, chain: this.chain, blockNumber: Number(bn.result as bigint), blockTs, lagMs: ts - blockTs };
+      }
+    }
     const best = new Map<string, DexQuote>();
-    results.forEach((r, i) => {
+    results.slice(0, calls.length).forEach((r, i) => {
       if (r.status !== "success") return;
       const c = calls[i];
       const amountOut = Number((r.result as readonly bigint[])[0]) / 10 ** c.outDecimals;

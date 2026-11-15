@@ -9,6 +9,8 @@
 //   dex→dex             same-chain, atomic (one tx, no inventory, no latency
 //                       tax beyond the block) — the searcher's trade
 //   cex→cex             two CEX books, a control for where the edge lives
+//   dex→perp / cex→perp  basis: long spot or a wrapper (WBTC, cbBTC), short
+//                       the perp, hold for convergence + funding
 //
 // Everything is env-tunable because the honest answer depends on the
 // operator's exchange fee tier and node placement, not on the market.
@@ -47,6 +49,21 @@ export const ROUTE_KINDS: Kind[] = (process.env.SPREAD_KINDS ?? KINDS.join(","))
   .split(",")
   .map((s) => s.trim() as Kind)
   .filter((k) => KINDS.includes(k));
+
+// A chain tick whose block timestamp trails the wall clock by more than this
+// is a stale RPC, not a dislocation: its quotes are stored but no cells are
+// derived from them. Base and Arbitrum blocks are 2s / 0.25s.
+export const MAX_BLOCK_LAG_MS = Number(process.env.SPREAD_MAX_BLOCK_LAG_MS ?? 30_000);
+
+// ---- perp side (basis hedge) ----
+export const PERP_VENUES: string[] = (process.env.SPREAD_PERP ?? "hl")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+// One-way taker fee on the perp, bps. Hyperliquid base tier is 4.5.
+export const PERP_TAKER_BPS: Record<string, number> = {
+  "hl-perp": Number(process.env.SPREAD_TAKER_BPS_HL ?? 4.5),
+};
 
 // Episode hysteresis (net bps after costs).
 export const EPISODE_OPEN_BPS = Number(process.env.SPREAD_EPISODE_OPEN_BPS ?? 5);
@@ -251,6 +268,7 @@ export interface PairConfig {
   pair: string; // base asset label
   tokens: Record<string, EvmToken>; // per chain name
   cex: Record<string, string>; // per venue: native symbol
+  perp?: Record<string, string>; // per perp venue: coin name
   maxGrossBps?: number; // override of MAX_GROSS_BPS for thin pairs
 }
 
@@ -276,6 +294,7 @@ const ALL_PAIRS: PairConfig[] = [
       arbitrum: { symbol: "WETH", address: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", decimals: 18 },
     },
     cex: { coinbase: "ETH-USD", okx: "ETH-USDC", binance: "ETHUSDC" },
+    perp: { hl: "ETH" },
   },
   {
     pair: "BTC",
@@ -284,6 +303,7 @@ const ALL_PAIRS: PairConfig[] = [
       arbitrum: { symbol: "WBTC", address: "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f", decimals: 8 },
     },
     cex: { coinbase: "BTC-USD", okx: "BTC-USDC", binance: "BTCUSDC" },
+    perp: { hl: "BTC" },
   },
   // ---- Base mid-caps ----
   {

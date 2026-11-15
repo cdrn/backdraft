@@ -10,6 +10,7 @@ import {
   EPISODE_CLOSE_BPS,
   EPISODE_OPEN_BPS,
   LATENCY_MS,
+  MAX_BLOCK_LAG_MS,
   PAIRS,
   POLL_INTERVAL_MS,
   ROUTE_KINDS,
@@ -17,7 +18,7 @@ import {
 } from "./config.js";
 import { EpisodeDetector } from "./derive/episodes.js";
 import { PaperLedger } from "./derive/paper.js";
-import { computeCells } from "./derive/spreads.js";
+import { computeCells, staleChains } from "./derive/spreads.js";
 import { Store } from "./store.js";
 
 const store = new Store(DB_PATH);
@@ -33,7 +34,9 @@ let n = 0;
 for (const b of buckets) {
   const ts = b * POLL_INTERVAL_MS;
   const t = store.rawBetween(ts - POLL_INTERVAL_MS / 2, ts + POLL_INTERVAL_MS / 2);
-  const cells = computeCells(t.books, t.quotes, PAIRS, SIZES_USD, ts, ROUTE_KINDS);
+  const stale = staleChains(t.chainTicks, MAX_BLOCK_LAG_MS);
+  const live = stale.size ? t.quotes.filter((q) => !stale.has(q.chain)) : t.quotes;
+  const cells = computeCells(t.books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, t.marks);
   store.insertCells(cells);
   detector.update(cells, ts);
   paper.update(cells, ts);
