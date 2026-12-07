@@ -103,7 +103,14 @@ export function computeCells(
           const usdOut = sellLeg(sell, qty);
           if (usdOut === null || !(usdOut > 0)) continue;
           const grossBps = (usdOut / size - 1) * 10_000;
-          if (!Number.isFinite(grossBps) || Math.abs(grossBps) > maxGross) continue;
+          if (!Number.isFinite(grossBps) || grossBps < -maxGross) continue;
+          // Above the sanity bound is either a broken quote or a crash-sized
+          // dislocation (Dec 2026: Base pools 1.5–13% under CEX). We can't tell
+          // which from one cell, so it's kept and flagged instead of dropped.
+          // Below −bound is thin-pool impact or a broken quote; the mirror
+          // route of any real dislocation is the positive one, so those still
+          // go (storing them would be DEGEN-at-$100k noise on every tick).
+          const flag = grossBps > maxGross ? 1 : 0;
           const cost = clipCost(buy, sell, size);
           if (isPerpVenue(sell)) {
             // exit-impact proxy: half of the spot leg's own round trip now
@@ -130,6 +137,7 @@ export function computeCells(
             costBps: cost.totalBps,
             netBps,
             netUsd: (netBps / 10_000) * size,
+            flag,
           });
         }
       }

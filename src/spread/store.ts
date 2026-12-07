@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import type { Episode } from "./derive/episodes.js";
+import type { SpreadEvent } from "./derive/events.js";
 import type { PaperEntry, PaperStats } from "./derive/paper.js";
 import type { Book, Cell, ChainTick, DexQuote, Kind, PerpMark } from "./types.js";
 
@@ -27,6 +28,9 @@ export class Store {
   private insCell: Database.Statement;
   private upHour: Database.Statement;
   private upHist: Database.Statement;
+  private insEvent: Database.Statement;
+  private upEvent: Database.Statement;
+  private insEventTick: Database.Statement;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -81,9 +85,14 @@ export class Store {
         rebal_bps REAL NOT NULL,
         cost_bps REAL NOT NULL,
         net_bps REAL NOT NULL,
-        net_usd REAL NOT NULL
+        net_usd REAL NOT NULL,
+        flag INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+      -- Partial: only flagged cells are in it, so /api/flagged and the 24h
+      -- count never touch the 26M normal rows. Building it on an existing DB
+      -- is one sequential pass over cells (once, at the first start).
+      CREATE INDEX IF NOT EXISTS idx_cells_flag_ts ON cells(ts) WHERE flag = 1;
       CREATE INDEX IF NOT EXISTS idx_cells_route_size_ts ON cells(route, size, ts);
       -- Hourly rollups of cells, maintained on insert. Stats read these, never
       -- the cells table: a week of cells is ~8M rows and the box has 1 GB.
@@ -121,6 +130,35 @@ export class Store {
         realized_usd REAL
       );
       CREATE INDEX IF NOT EXISTS idx_paper_settled ON paper_entries(settled_ts);
+      -- Market-wide events (derive/events.ts). AUTOINCREMENT so a backfill that
+      -- rebuilds events never reuses an id that event_ticks still points at.
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        opened_ts INTEGER NOT NULL,
+        closed_ts INTEGER,
+        last_ts INTEGER NOT NULL,
+        peak_bps REAL NOT NULL,
+        peak_route TEXT NOT NULL,
+        peak_size REAL NOT NULL,
+        peak_usd REAL NOT NULL,
+        n_cells INTEGER NOT NULL,
+        n_flagged INTEGER NOT NULL,
+        max_flagged_gross REAL,
+        routes TEXT NOT NULL,
+        chains TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_opened ON events(opened_ts);
+      -- Raw inputs of every tick while an event is open (+ pre-roll). Raw, not
+      -- derived: a backfill can't recreate these, so it never deletes them.
+      -- A rowid table, not WITHOUT ROWID: payloads are ~100s of KB and SQLite
+      -- recommends WITHOUT ROWID only for rows well under a page. payload is
+      -- the last column so a scan on (event_id, ts) never reads its overflow.
+      CREATE TABLE IF NOT EXISTS event_ticks (
+        event_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (event_id, ts)
+      );
     `);
     this.ensureRollups();
     this.insBook = this.db.prepare(
@@ -146,9 +184,20 @@ export class Store {
     );
     this.insCell = this.db.prepare(
       `INSERT INTO cells (ts, pair, kind, buy, sell, route, size, buy_px, sell_px,
-         gross_bps, fee_bps, gas_bps, rebal_bps, cost_bps, net_bps, net_usd)
+         gross_bps, fee_bps, gas_bps, rebal_bps, cost_bps, net_bps, net_usd, flag)
        VALUES (@ts, @pair, @kind, @buy, @sell, @route, @size, @buyPx, @sellPx,
-         @grossBps, @feeBps, @gasBps, @rebalBps, @costBps, @netBps, @netUsd)`,
+         @grossBps, @feeBps, @gasBps, @rebalBps, @costBps, @netBps, @netUsd, @flag)`,
+    );
+    this.insEvent = this.db.prepare(
+      `INSERT INTO events (opened_ts, closed_ts, last_ts, peak_bps, peak_route, peak_size, peak_usd, n_cells, n_flagged, max_flagged_gross, routes, chains)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.upEvent = this.db.prepare(
+      `UPDATE events SET closed_ts = ?, last_ts = ?, peak_bps = ?, peak_route = ?, peak_size = ?, peak_usd = ?,
+         n_cells = ?, n_flagged = ?, max_flagged_gross = ?, routes = ?, chains = ? WHERE id = ?`,
+    );
+    this.insEventTick = this.db.prepare(
+      `INSERT OR IGNORE INTO event_ticks (event_id, ts, payload) VALUES (?, ?, ?)`,
     );
   }
 
@@ -167,6 +216,9 @@ export class Store {
     if (cellCols.length && !cellCols.includes("kind")) {
       console.warn("[spread:store] v1 cells schema found — dropping derived tables; run spread:backfill");
       this.db.exec(`DROP TABLE cells; DROP TABLE IF EXISTS episodes; DROP TABLE IF EXISTS paper_entries;`);
+    } else if (cellCols.length && !cellCols.includes("flag")) {
+      // Schema-only in SQLite (constant default): instant on an 11 GB table.
+      this.db.exec(`ALTER TABLE cells ADD COLUMN flag INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -190,14 +242,15 @@ export class Store {
     this.db.exec(`
       DELETE FROM cell_hour; DELETE FROM cell_hist;
       INSERT INTO cell_hour SELECT route, size, ts / ${Store.HOUR_MS}, MIN(pair), MIN(kind), COUNT(*), SUM(net_bps > 0), MAX(net_bps)
-        FROM cells GROUP BY route, size, ts / ${Store.HOUR_MS};
+        FROM cells WHERE flag = 0 GROUP BY route, size, ts / ${Store.HOUR_MS};
       INSERT INTO cell_hist SELECT route, size, ts / ${Store.HOUR_MS}, ${Store.BUCKET_SQL}, COUNT(*)
-        FROM cells GROUP BY route, size, ts / ${Store.HOUR_MS}, ${Store.BUCKET_SQL};
+        FROM cells WHERE flag = 0 GROUP BY route, size, ts / ${Store.HOUR_MS}, ${Store.BUCKET_SQL};
     `);
   }
 
   private addCell(c: Cell): void {
     this.insCell.run(c);
+    if (c.flag) return; // stored for the record, never in the stats
     const hour = Math.floor(c.ts / Store.HOUR_MS);
     this.upHour.run(c.route, c.size, hour, c.pair, c.kind, c.netBps > 0 ? 1 : 0, c.netBps);
     this.upHist.run(c.route, c.size, hour, Math.floor(c.netBps));
@@ -285,9 +338,12 @@ export class Store {
       costBps: r.cost_bps as number,
       netBps: r.net_bps as number,
       netUsd: r.net_usd as number,
+      flag: (r.flag as number) ?? 0,
     };
   }
 
+  // Latest cell per (route, size), flagged ones included (flag set) so the
+  // dashboard can grey them; anything ranking them must skip flag = 1.
   latestCells(): Cell[] {
     const rows = this.db
       .prepare(
@@ -316,6 +372,9 @@ export class Store {
     const h = Math.floor(rollupBeforeTs / Store.HOUR_MS);
     this.db.prepare(`DELETE FROM cell_hour WHERE hour < ?`).run(h);
     this.db.prepare(`DELETE FROM cell_hist WHERE hour < ?`).run(h);
+    // events + their raw capture live as long as the rollups
+    this.db.prepare(`DELETE FROM event_ticks WHERE ts < ?`).run(rollupBeforeTs);
+    this.db.prepare(`DELETE FROM events WHERE opened_ts < ? AND closed_ts IS NOT NULL`).run(rollupBeforeTs);
     this.db.prepare(`DELETE FROM chain_ticks WHERE ts < ?`).run(beforeTs);
     this.db.prepare(`DELETE FROM perp_marks WHERE ts < ?`).run(beforeTs);
     return {
@@ -358,7 +417,7 @@ export class Store {
       latest.ts === null
         ? []
         : (
-            this.db.prepare(`SELECT route, MAX(net_bps) AS netBps FROM cells WHERE ts = ? AND size = ? GROUP BY route`).all(latest.ts, size) as {
+            this.db.prepare(`SELECT route, MAX(net_bps) AS netBps FROM cells WHERE ts = ? AND size = ? AND flag = 0 GROUP BY route`).all(latest.ts, size) as {
               route: string;
               netBps: number;
             }[]
@@ -391,7 +450,7 @@ export class Store {
     const rows = this.db
       .prepare(
         `SELECT route, ts, MAX(net_bps) AS netBps FROM cells
-         WHERE ts >= ? AND size = ? GROUP BY route, ts ORDER BY ts`,
+         WHERE ts >= ? AND size = ? AND flag = 0 GROUP BY route, ts ORDER BY ts`,
       )
       .all(Date.now() - minutes * 60_000, size) as { route: string; ts: number; netBps: number }[];
     const out: Record<string, { ts: number; netBps: number }[]> = {};
@@ -405,6 +464,139 @@ export class Store {
         c: number;
       }
     ).c;
+  }
+
+  // ---- flagged (implausible) cells ----
+  // INDEXED BY pins the partial index: without stats the planner could pick
+  // idx_cells_ts and walk every cell in the window.
+
+  flaggedCount(sinceTs: number): number {
+    return (
+      this.db.prepare(`SELECT COUNT(*) c FROM cells INDEXED BY idx_cells_flag_ts WHERE flag = 1 AND ts >= ?`).get(sinceTs) as { c: number }
+    ).c;
+  }
+
+  flaggedSince(sinceTs: number, limit: number): { ts: number; route: string; size: number; grossBps: number; netBps: number }[] {
+    return this.db
+      .prepare(
+        `SELECT ts, route, size, gross_bps AS grossBps, net_bps AS netBps FROM cells INDEXED BY idx_cells_flag_ts
+         WHERE flag = 1 AND ts >= ? ORDER BY ts DESC LIMIT ?`,
+      )
+      .all(sinceTs, limit) as { ts: number; route: string; size: number; grossBps: number; netBps: number }[];
+  }
+
+  // ---- events ----
+
+  insertEvent(ev: Omit<SpreadEvent, "id">): number {
+    const info = this.insEvent.run(
+      ev.openedTs, ev.closedTs, ev.lastTs, ev.peakBps, ev.peakRoute, ev.peakSize, ev.peakUsd,
+      ev.nCells, ev.nFlagged, ev.maxFlaggedGross, JSON.stringify(ev.routes), JSON.stringify(ev.chains),
+    );
+    return Number(info.lastInsertRowid);
+  }
+
+  updateEvent(ev: SpreadEvent): void {
+    this.upEvent.run(
+      ev.closedTs, ev.lastTs, ev.peakBps, ev.peakRoute, ev.peakSize, ev.peakUsd,
+      ev.nCells, ev.nFlagged, ev.maxFlaggedGross, JSON.stringify(ev.routes), JSON.stringify(ev.chains), ev.id,
+    );
+  }
+
+  // One transaction per tick (or per pre-roll flush), like insertTick.
+  insertEventTicks(eventId: number, ticks: { ts: number; payload: string }[]): void {
+    this.db.transaction(() => {
+      for (const t of ticks) this.insEventTick.run(eventId, t.ts, t.payload);
+    })();
+  }
+
+  private rowToEvent(r: Record<string, unknown>): SpreadEvent & { nTicks?: number } {
+    return {
+      id: r.id as number,
+      openedTs: r.opened_ts as number,
+      closedTs: r.closed_ts as number | null,
+      lastTs: r.last_ts as number,
+      peakBps: r.peak_bps as number,
+      peakRoute: r.peak_route as string,
+      peakSize: r.peak_size as number,
+      peakUsd: r.peak_usd as number,
+      nCells: r.n_cells as number,
+      nFlagged: r.n_flagged as number,
+      maxFlaggedGross: r.max_flagged_gross as number | null,
+      routes: JSON.parse(r.routes as string),
+      chains: JSON.parse(r.chains as string),
+      ...(r.n_ticks !== undefined ? { nTicks: r.n_ticks as number } : {}),
+    };
+  }
+
+  openEvent(): SpreadEvent | null {
+    const r = this.db.prepare(`SELECT * FROM events WHERE closed_ts IS NULL ORDER BY id DESC LIMIT 1`).get() as Record<string, unknown> | undefined;
+    return r ? this.rowToEvent(r) : null;
+  }
+
+  recentEvents(limit: number): (SpreadEvent & { nTicks?: number })[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT e.*, (SELECT COUNT(*) FROM event_ticks t WHERE t.event_id = e.id) AS n_ticks
+           FROM events e ORDER BY opened_ts DESC LIMIT ?`,
+        )
+        .all(limit) as Record<string, unknown>[]
+    ).map((r) => this.rowToEvent(r));
+  }
+
+  eventById(id: number): (SpreadEvent & { nTicks: number; firstTickTs: number | null; lastTickTs: number | null }) | null {
+    const r = this.db.prepare(`SELECT * FROM events WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    const t = this.eventTickInfo(id);
+    if (!r && !t.nTicks) return null;
+    // an event row can be gone while its capture survives (backfill rebuilt
+    // events with different thresholds): still serve the ticks
+    return { ...(r ? this.rowToEvent(r) : ({ id } as SpreadEvent)), ...t };
+  }
+
+  eventTickInfo(id: number): { nTicks: number; firstTickTs: number | null; lastTickTs: number | null } {
+    return this.db
+      .prepare(`SELECT COUNT(*) AS nTicks, MIN(ts) AS firstTickTs, MAX(ts) AS lastTickTs FROM event_ticks WHERE event_id = ?`)
+      .get(id) as { nTicks: number; firstTickTs: number | null; lastTickTs: number | null };
+  }
+
+  // One tick after `afterTs`, by PK seek. The server pages through a capture
+  // with this rather than holding an iterator open: an open better-sqlite3
+  // iterator locks the connection the collector writes on.
+  nextEventTick(id: number, afterTs: number): { ts: number; payload: string } | undefined {
+    return this.db
+      .prepare(`SELECT ts, payload FROM event_ticks WHERE event_id = ? AND ts > ? ORDER BY ts LIMIT 1`)
+      .get(id, afterTs) as { ts: number; payload: string } | undefined;
+  }
+
+  // Backfill: drop derived events in the replayed window (older ones can't be
+  // rebuilt — their cells are past raw retention — so they stay).
+  clearEventsSince(ts: number): void {
+    this.db.prepare(`DELETE FROM events WHERE opened_ts >= ?`).run(ts);
+  }
+
+  // Backfill: captures whose event row was rebuilt under a new id get
+  // re-pointed at the rebuilt event that covers them. Returns orphans left.
+  relinkEventTicks(): { relinked: number; orphaned: number[] } {
+    const orphans = this.db
+      .prepare(
+        `SELECT event_id AS id, MIN(ts) AS lo, MAX(ts) AS hi FROM event_ticks
+         WHERE event_id NOT IN (SELECT id FROM events) GROUP BY event_id`,
+      )
+      .all() as { id: number; lo: number; hi: number }[];
+    let relinked = 0;
+    const orphaned: number[] = [];
+    const find = this.db.prepare(
+      `SELECT id FROM events WHERE opened_ts <= ? AND COALESCE(closed_ts, last_ts) >= ? ORDER BY opened_ts DESC LIMIT 1`,
+    );
+    const move = this.db.prepare(`UPDATE OR IGNORE event_ticks SET event_id = ? WHERE event_id = ?`);
+    for (const o of orphans) {
+      const hit = find.get(o.hi, o.lo) as { id: number } | undefined;
+      if (hit) {
+        move.run(hit.id, o.id);
+        relinked++;
+      } else orphaned.push(o.id);
+    }
+    return { relinked, orphaned };
   }
 
   // ---- episodes ----

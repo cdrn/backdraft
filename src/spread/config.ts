@@ -45,6 +45,9 @@ export const SIZES_USD: number[] = (process.env.SPREAD_SIZES ?? "5000,25000,1000
   .filter((n) => n > 0);
 
 // Which route kinds to compute. Default all four.
+// Depth kept per book side in an event tick: 20× the largest clip, ≥200 levels.
+export const EVENT_BOOK_USD_CAP = Number(process.env.SPREAD_EVENT_BOOK_USD_CAP ?? 20 * Math.max(...SIZES_USD));
+
 export const ROUTE_KINDS: Kind[] = (process.env.SPREAD_KINDS ?? KINDS.join(","))
   .split(",")
   .map((s) => s.trim() as Kind)
@@ -73,6 +76,18 @@ export const EPISODE_CLOSE_BPS = Number(process.env.SPREAD_EPISODE_CLOSE_BPS ?? 
 // broken quote (stale book, empty tier), not a dislocation. Mid-caps on thin
 // pools can legitimately show more, so it's per-pair overridable below.
 export const MAX_GROSS_BPS = Number(process.env.SPREAD_MAX_GROSS_BPS ?? 300);
+
+// ---- events (market-wide dislocations) ----
+// An event opens when any non-flagged cell clears EVENT_BPS net, stays open
+// while some cell keeps clearing it, closes after EVENT_HOLD_MS without one,
+// and is force-split at EVENT_MAX_MS (the continuation is recorded but not
+// tick-captured, so a broken pool can't capture forever). While open, every
+// tick's raw inputs are kept in `event_ticks` with books trimmed much wider
+// than the normal books table — enough depth to re-price any clip offline.
+export const EVENT_BPS = Number(process.env.SPREAD_EVENT_BPS ?? 50);
+export const EVENT_HOLD_MS = Number(process.env.SPREAD_EVENT_HOLD_MS ?? 300_000);
+export const EVENT_MAX_MS = Number(process.env.SPREAD_EVENT_MAX_MS ?? 3_600_000);
+export const EVENT_PREROLL_TICKS = 6;
 
 // ---- CEX side ----
 

@@ -9,6 +9,9 @@ import {
   DB_PATH,
   EPISODE_CLOSE_BPS,
   EPISODE_OPEN_BPS,
+  EVENT_BPS,
+  EVENT_HOLD_MS,
+  EVENT_MAX_MS,
   LATENCY_MS,
   MAX_BLOCK_LAG_MS,
   PAIRS,
@@ -17,6 +20,7 @@ import {
   SIZES_USD,
 } from "./config.js";
 import { EpisodeDetector } from "./derive/episodes.js";
+import { EventDetector } from "./derive/events.js";
 import { PaperLedger } from "./derive/paper.js";
 import { computeCells, staleChains } from "./derive/spreads.js";
 import { Store } from "./store.js";
@@ -26,10 +30,17 @@ store.clearCells();
 store.clearEpisodes();
 store.clearPaperEntries();
 const detector = new EpisodeDetector(store, EPISODE_OPEN_BPS, EPISODE_CLOSE_BPS);
+// Events are rebuilt from the replayed cells, but only inside the replay
+// window: older events' cells are past raw retention and can't be redone.
+// Their raw tick capture (event_ticks) can't be recreated retroactively at
+// all — it only exists for events the live collector saw — so it is never
+// deleted here; captures are re-pointed at the rebuilt event covering them.
+const events = new EventDetector(store, { bps: EVENT_BPS, holdMs: EVENT_HOLD_MS, maxMs: EVENT_MAX_MS });
 const paper = new PaperLedger(store, EPISODE_OPEN_BPS, LATENCY_MS, POLL_INTERVAL_MS * 3);
 
 // One tick at a time (the raw tables are far bigger than the box's RAM).
 const buckets = store.tickBuckets(POLL_INTERVAL_MS);
+if (buckets.length) store.clearEventsSince(buckets[0] * POLL_INTERVAL_MS - POLL_INTERVAL_MS / 2);
 let n = 0;
 for (const b of buckets) {
   const ts = b * POLL_INTERVAL_MS;
@@ -38,10 +49,20 @@ for (const b of buckets) {
   const live = stale.size ? t.quotes.filter((q) => !stale.has(q.chain)) : t.quotes;
   const cells = computeCells(t.books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, t.marks);
   store.insertCells(cells);
-  detector.update(cells, ts);
-  paper.update(cells, ts);
+  events.update(cells, ts);
+  const clean = cells.filter((c) => !c.flag);
+  detector.update(clean, ts);
+  paper.update(clean, ts);
   n++;
   if (n % 1000 === 0) console.log(`  ${n}/${buckets.length} ticks`);
+}
+
+const link = store.relinkEventTicks();
+console.log(`events: ${link.relinked} captures re-linked${link.orphaned.length ? `, orphaned (no rebuilt event covers them, still at /api/events/<id>/ticks): ${link.orphaned.join(",")}` : ""}`);
+for (const ev of store.recentEvents(50)) {
+  console.log(
+    `  event #${ev.id}  ${new Date(ev.openedTs).toISOString()}  ${((ev.lastTs - ev.openedTs) / 1000).toFixed(0)}s  peak ${ev.peakRoute} ${ev.peakBps.toFixed(1)}bps @ $${ev.peakSize.toLocaleString()}  ${ev.routes.length} routes  ${ev.nFlagged} flagged  ${ev.nTicks ?? 0} ticks${ev.closedTs ? "" : "  [OPEN]"}`,
+  );
 }
 
 const ps = store.paperStats();

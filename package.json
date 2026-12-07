@@ -6,7 +6,7 @@
   "main": "dist/seismograph.js",
   "scripts": {
     "build": "tsc",
-    "test": "tsx --test src/**/*.test.ts",
+    "test": "tsx --test \"src/**/*.test.ts\"",
     "dev": "tsx watch src/seismograph.ts",
     "start": "node dist/seismograph.js",
     "delta": "tsx src/delta/main.ts",

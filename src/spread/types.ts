@@ -94,6 +94,10 @@ export interface Cell {
   costBps: number;
   netBps: number;
   netUsd: number;
+  // 0 = normal. 1 = implausible: gross above the pair's maxGrossBps. Kept and
+  // stored so a crash-sized dislocation is measured rather than dropped, but
+  // excluded from rollups, stats, episodes, paper and the event trigger.
+  flag: number;
 }
 
 export function routeKey(pair: string, buy: string, sell: string): string {

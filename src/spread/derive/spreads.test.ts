@@ -91,15 +91,30 @@ test("kinds filter drops unwanted routes", () => {
   assert.ok(cells.every((c) => c.kind === "dex→cex"));
 });
 
-test("absurd gross is dropped as a broken quote", () => {
+test("gross above the sanity bound is kept and flagged, not dropped", () => {
+  // DEX at 2000, CEX bids 3000: +5000 bps gross on dex→cex
   const cells = computeCells([book(3000, 3001)], quotes(2000, SIZE / 3000), PAIRS, [SIZE], 1);
-  assert.equal(cells.filter((x) => x.kind === "dex→cex").length, 0);
+  const up = cells.filter((x) => x.kind === "dex→cex");
+  assert.equal(up.length, 1);
+  assert.equal(up[0].flag, 1);
+  assert.ok(up[0].grossBps > 300);
+  assert.ok(Number.isFinite(up[0].netBps) && up[0].costBps > 0, "costs still computed");
+  // the mirror route is hugely negative: still dropped (impact / broken quote, never an edge)
+  assert.equal(cells.filter((x) => x.kind === "cex→dex").length, 0);
+});
+
+test("cells inside the bound are flag 0", () => {
+  const cells = computeCells([book(2010, 2011)], quotes(2000, SIZE / 2010), PAIRS, [SIZE], 1);
+  assert.ok(cells.length > 0);
+  assert.ok(cells.every((c) => c.flag === 0));
 });
 
 test("per-pair maxGrossBps widens the sanity bound for thin pairs", () => {
   const wide = [{ ...PAIRS[0], maxGrossBps: 10_000 }];
   const cells = computeCells([book(3000, 3001)], quotes(2000, SIZE / 3000), wide, [SIZE], 1);
-  assert.equal(cells.filter((x) => x.kind === "dex→cex").length, 1);
+  const c = cells.filter((x) => x.kind === "dex→cex");
+  assert.equal(c.length, 1);
+  assert.equal(c[0].flag, 0);
 });
 
 test("thin book yields no cell", () => {

@@ -8,7 +8,10 @@ import {
   CHAIN_NAMES,
   DEXES,
   EPISODE_OPEN_BPS,
+  EVENT_BPS,
   LATENCY_MS,
+  MAX_GROSS_BPS,
+  PAIRS,
   POLL_INTERVAL_MS,
   PORT,
   PUBLIC_DIR,
@@ -24,6 +27,25 @@ function json(res: ServerResponse, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+// Stream an event's captured ticks as one JSON array, a row at a time with
+// backpressure. Payloads are already JSON; they're spliced in, not re-parsed.
+async function streamTicks(res: ServerResponse, store: Store, id: number): Promise<void> {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.write("[");
+  let after = -Infinity;
+  let first = true;
+  for (;;) {
+    const t = store.nextEventTick(id, after);
+    if (!t) break;
+    after = t.ts;
+    const ok = res.write(`${first ? "" : ","}{"ts":${t.ts},"payload":${t.payload}}`);
+    first = false;
+    if (!ok) await new Promise((r) => res.once("drain", r));
+    if (res.destroyed) return;
+  }
+  res.end("]");
+}
+
 export function startServer(store: Store, collector?: Collector): void {
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
@@ -36,6 +58,37 @@ export function startServer(store: Store, collector?: Collector): void {
 
     if (url.pathname === "/api/stats")
       return json(res, routeStats(store, num("days", 7), num("size", SIZES_USD[0])));
+
+    if (url.pathname === "/api/flagged") {
+      const hours = num("hours", 24);
+      return json(res, store.flaggedSince(Date.now() - hours * 3_600_000, Math.min(num("limit", 200), 5000)));
+    }
+
+    if (url.pathname === "/api/events") return json(res, store.recentEvents(Math.min(num("limit", 50), 500)));
+
+    const evMatch = /^\/api\/events\/(\d+)(\/ticks)?$/.exec(url.pathname);
+    if (evMatch) {
+      const id = Number(evMatch[1]);
+      if (evMatch[2]) {
+        if (!store.eventTickInfo(id).nTicks && !store.eventById(id)) {
+          res.writeHead(404);
+          res.end("no such event");
+          return;
+        }
+        streamTicks(res, store, id).catch((err) => {
+          console.error(`[spread:server] event ${id} ticks: ${err instanceof Error ? err.message : err}`);
+          res.destroy();
+        });
+        return;
+      }
+      const ev = store.eventById(id);
+      if (!ev) {
+        res.writeHead(404);
+        res.end("no such event");
+        return;
+      }
+      return json(res, ev);
+    }
 
     if (url.pathname === "/api/episodes") return json(res, store.recentEpisodes(num("limit", 50)));
 
@@ -57,6 +110,10 @@ export function startServer(store: Store, collector?: Collector): void {
         exec: CEX_EXEC,
         openBps: EPISODE_OPEN_BPS,
         openEpisodes: store.openEpisodes().length,
+        eventBps: EVENT_BPS,
+        openEvent: store.openEvent(),
+        flagged24h: store.flaggedCount(Date.now() - 86_400_000),
+        maxGross: Object.fromEntries(PAIRS.map((p) => [p.pair, p.maxGrossBps ?? MAX_GROSS_BPS])),
         ticks24h: store.tickCount(Date.now() - 86_400_000),
         health: collector ? [...collector.health.values()] : [],
         blocks: collector ? [...collector.blocks.values()] : [],

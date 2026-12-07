@@ -24,6 +24,12 @@
   .pill { display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border-radius:6px; border:1px solid var(--edge); }
   .pill::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--green); }
   .pill.bad::before { background:var(--red); }
+  .pill.warn::before { background:var(--amber); }
+  a.pill { color:inherit; text-decoration:none; }
+  a.pill.ev { color:var(--red); border-color:rgba(239,96,96,0.45); }
+  tr.unv td { color:var(--faint); }
+  .unv-tag { font-family:"Archivo",sans-serif; font-size:8.5px; padding:2px 6px; border-radius:5px; border:1px dashed var(--faint); color:var(--faint); text-transform:uppercase; letter-spacing:0.06em; margin-left:6px; }
+  a.lnk { color:var(--dim); }
   .explainer { font-size:12px; color:var(--dim); margin:14px 2px 22px; line-height:1.65; }
   .explainer b { color:var(--txt); }
   .panel { background:var(--panel); border:1px solid var(--edge); border-radius:10px; }
@@ -135,6 +141,12 @@
     <table class="lst" id="episodes"><thead><tr><th>Route</th><th>Opened</th><th>Lasted</th><th>Peak</th><th>Best size</th><th>$/clip</th></tr></thead><tbody></tbody></table>
   </div>
 
+  <div class="sec" style="margin-top:14px;">Events <span class="sub2">market-wide dislocations · raw ticks captured while open</span></div>
+  <div class="panel tbl">
+    <table class="lst" id="events"><thead><tr><th>Opened</th><th>Lasted</th><th>Peak</th><th>Peak route · size · $/clip</th><th>Routes</th><th>Chains</th><th>Flagged</th><th>Capture</th></tr></thead><tbody></tbody></table>
+    <div class="note">An <b>event</b> opens when any route clears the event threshold net, and closes after a quiet hold. While one is open, per-route episode alerts are muted and every tick's raw books (wide), quotes and marks are kept — <b>Capture</b> downloads them as JSON. <b>Flagged</b> cells cleared the pair's sanity bound: a broken quote or a crash too big to believe without checking.</div>
+  </div>
+
   <footer><span>backdraft · spread — cross-venue instrument</span><span id="updated"></span></footer>
 </div>
 <div id="tooltip"></div>
@@ -166,6 +178,8 @@ function renderStatus(s) {
   const fund = (s.marks||[]).map(m=>`<span class="pill" title="hourly ${(m.fundingHourly*1e4).toFixed(2)} bps, mark ${m.mark}">${m.pair} funding ${(m.fundingApr*100).toFixed(1)}%/yr</span>`).join("");
   document.getElementById("health").innerHTML = s.health.map(h=>`<span class="pill ${h.ok?"":"bad"}" title="${h.lastError||"ok"}">${h.name}${lagOf(h.name)}</span>`).join("") + fund
     + (s.dexes||[]).map(d=>`<span class="pill dex ${d.quotes?"":"bad"}" title="${d.label} · ${d.quotes} quotes last tick">${d.id}</span>`).join("")
+    + `<a class="pill ${s.flagged24h?"warn":""}" href="/api/flagged?hours=24" target="_blank" title="cells whose gross cleared the pair's sanity bound in the last 24h: broken quote or crash-sized dislocation. Stored, not in stats/episodes/paper">flagged ${s.flagged24h}/24h</a>`
+    + (s.openEvent?`<a class="pill bad ev" href="/api/events/${s.openEvent.id}" target="_blank" title="market-wide event open since ${new Date(s.openEvent.openedTs).toLocaleTimeString()} — raw ticks being captured">EVENT #${s.openEvent.id} ${fmtBps(s.openEvent.peakBps)}</a>`:"")
     + `<span>poll ${Math.round(s.pollIntervalMs/1000)}s</span>`;
   const seg=document.getElementById("seg-size");
   if (!seg.children.length) { seg.innerHTML = s.sizes.map((v,i)=>`<button data-v="${v}" class="${i===0?"on":""}">${fmtSize(v)}</button>`).join(""); if (state.size==null) state.size=s.sizes[0]; }
@@ -175,7 +189,7 @@ function renderHero(board) {
   const pairSeg=document.getElementById("seg-pair");
   const pairs=[...new Set(board.map(c=>c.pair))].sort();
   if (pairSeg.children.length!==pairs.length+1) pairSeg.innerHTML=`<button data-v="all" class="${state.pair==="all"?"on":""}">all</button>`+pairs.map(p=>`<button data-v="${p}" class="${state.pair===p?"on":""}">${p}</button>`).join("");
-  let best=null; for (const c of board) { if (c.size!==state.size||!routeOk(c.route)) continue; if (!best||c.netBps>best.netBps) best=c; }
+  let best=null; for (const c of board) { if (c.flag||c.size!==state.size||!routeOk(c.route)) continue; if (!best||c.netBps>best.netBps) best=c; }
   const a=document.getElementById("hero-action"), v=document.getElementById("hero-via"), bps=document.getElementById("hero-bps"), usd=document.getElementById("hero-usd");
   if (!best) { a.textContent="no data yet"; v.textContent=""; bps.textContent="—"; usd.textContent=""; return; }
   const px=(x)=>x>=100?x.toFixed(2):x>=1?x.toFixed(4):x.toPrecision(4);
@@ -185,19 +199,32 @@ function renderHero(board) {
   usd.innerHTML = `<b>${fmtUsd(best.netUsd)}</b> on one ${fmtSize(state.size)} clip`;
 }
 
-function renderRoutes(stats) {
+// Flagged = gross above the pair's sanity bound. The board shows the latest
+// one per route greyed (never ranked, never in stats); only if it is from
+// the current tick, so an old broken quote doesn't haunt a route.
+function flaggedNow(board) {
+  const latest=Math.max(0,...board.filter(c=>c.size===state.size).map(c=>c.ts));
+  const m=new Map(); for (const c of board) if (c.flag&&c.size===state.size&&c.ts===latest&&routeOk(c.route)) m.set(c.route,c);
+  return m;
+}
+const boundOf = (pair) => (state.status&&state.status.maxGross&&state.status.maxGross[pair])||300;
+const unvTag = (c) => `<span class="unv-tag" title="gross ${fmtBps(c.grossBps)} bps is past the ${boundOf(c.pair)} bps sanity bound: broken quote or crash. Not in stats.">unverified &gt;${boundOf(c.pair)}</span>`;
+
+function renderRoutes(stats, board) {
+  const fl=flaggedNow(board||[]);
   const rows=[...stats].filter(r=>routeOk(r.route)).sort((a,b)=>(b.currentNetBps??-1e9)-(a.currentNetBps??-1e9));
+  for (const [route,c] of fl) if (!rows.some(r=>r.route===route)) rows.push({route,kind:c.kind,currentNetBps:null,positiveShare:0,p50Bps:null,p90Bps:null,maxBps:null,episodes:0,medianDurationSec:null});
   const tb=document.querySelector("#routes tbody");
   if (!rows.length){ tb.innerHTML=`<tr><td colspan="9" class="dim" style="text-align:center;padding:20px">collecting…</td></tr>`; return; }
-  tb.innerHTML=rows.map(r=>`<tr>
-    <td>${prettyRoute(r.route)}${r.openNow?'<span class="live-pill">live</span>':""}</td>
+  tb.innerHTML=rows.map(r=>{ const f=fl.get(r.route); return `<tr class="${f&&r.currentNetBps==null?"unv":""}">
+    <td>${prettyRoute(r.route)}${r.openNow?'<span class="live-pill">live</span>':""}${f?unvTag(f):""}</td>
     <td>${kindTag(r.kind||kindOfRoute(r.route))}</td>
-    <td class="${heat(r.currentNetBps)}">${fmtBps(r.currentNetBps)}</td>
+    ${f&&r.currentNetBps==null?`<td class="dim" title="flagged cell, not counted">${fmtBps(f.netBps)}</td>`:`<td class="${heat(r.currentNetBps)}">${fmtBps(r.currentNetBps)}</td>`}
     <td><span class="bar" style="width:${Math.round(r.positiveShare*60)}px"></span>${(r.positiveShare*100).toFixed(1)}%</td>
     <td class="${r.p50Bps>0?"pos":"dim"}">${fmtBps(r.p50Bps)}</td>
     <td class="${r.p90Bps>0?"pos":"dim"}">${fmtBps(r.p90Bps)}</td>
     <td class="${r.maxBps>0?"pos":"dim"}">${fmtBps(r.maxBps)}</td>
-    <td>${r.episodes}</td><td>${fmtDur(r.medianDurationSec)}</td></tr>`).join("");
+    <td>${r.episodes}</td><td>${fmtDur(r.medianDurationSec)}</td></tr>`; }).join("");
 }
 
 function renderPaper(p) {
@@ -217,6 +244,20 @@ function renderEpisodes(eps) {
     <td>${new Date(e.openedTs).toLocaleString()}</td>
     <td>${fmtDur(((e.closedTs??e.lastTs)-e.openedTs)/1000)}</td>
     <td class="pos">${fmtBps(e.peakBps)}</td><td>${fmtSize(e.peakSize)}</td><td>${fmtUsd(e.peakUsd)}</td></tr>`).join("");
+}
+
+function renderEvents(evs) {
+  const tb=document.querySelector("#events tbody");
+  if (!evs.length){ tb.innerHTML=`<tr><td colspan="8" class="dim" style="text-align:center;padding:20px">none yet — no cell has cleared +${(state.status&&state.status.eventBps)||50} bps net</td></tr>`; return; }
+  tb.innerHTML=evs.map(e=>`<tr>
+    <td>#${e.id} ${new Date(e.openedTs).toLocaleString()}${e.closedTs?"":'<span class="live-pill">live</span>'}</td>
+    <td>${fmtDur((e.lastTs-e.openedTs)/1000)}</td>
+    <td class="pos">${fmtBps(e.peakBps)}</td>
+    <td>${e.peakRoute?prettyRoute(e.peakRoute):"—"} · ${fmtSize(e.peakSize)} · ${fmtUsd(e.peakUsd)}</td>
+    <td>${e.routes.length}</td>
+    <td>${(e.chains||[]).join(", ")||"—"}</td>
+    <td class="${e.nFlagged?"":"dim"}" title="${e.maxFlaggedGross!=null?"max flagged gross "+fmtBps(e.maxFlaggedGross)+" bps":""}">${e.nFlagged}${e.maxFlaggedGross!=null?` <span class="dim">(${fmtBps(e.maxFlaggedGross)})</span>`:""}</td>
+    <td>${e.nTicks?`<a class="lnk" href="/api/events/${e.id}/ticks" target="_blank">${e.nTicks} ticks</a>`:'<span class="dim">—</span>'}</td></tr>`).join("");
 }
 
 // ---- chart ----
@@ -259,14 +300,15 @@ cvNet.addEventListener("mouseleave",()=>{tip.style.display="none";drawNet();});
 async function refresh(){ try{
   const status=await fetch("/api/status").then(r=>r.json()); renderStatus(status);
   const mins = state.days===1?120:360;
-  const [board,stats,series,paper,eps]=await Promise.all([
+  const [board,stats,series,paper,eps,evs]=await Promise.all([
     fetch("/api/board").then(r=>r.json()),
     fetch(`/api/stats?days=${state.days}&size=${state.size}`).then(r=>r.json()),
     fetch(`/api/series?minutes=${mins}&size=${state.size}`).then(r=>r.json()),
     fetch(`/api/paper?days=${state.days}&limit=1`).then(r=>r.json()),
     fetch("/api/episodes?limit=25").then(r=>r.json()),
+    fetch("/api/events?limit=25").then(r=>r.json()),
   ]);
-  renderHero(board); renderRoutes(stats); renderNet(series); renderPaper(paper); renderEpisodes(eps);
+  renderHero(board); renderRoutes(stats,board); renderNet(series); renderPaper(paper); renderEpisodes(eps); renderEvents(evs);
   document.getElementById("updated").textContent="updated "+new Date().toLocaleTimeString()+" · "+status.ticks24h+" ticks / 24h";
 }catch(e){ document.getElementById("updated").textContent="signal lost"; } }
 

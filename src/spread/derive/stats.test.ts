@@ -8,7 +8,7 @@ function cell(ts: number, route: string, netBps: number): Cell {
   return {
     ts, pair: "ETH", kind: "dex→dex", buy: "base/pcs", sell: "base/uni", route, size: 5000,
     buyPx: 1, sellPx: 1, grossBps: netBps, feeBps: 0, gasBps: 0, rebalBps: 0, costBps: 0, netBps,
-    netUsd: (netBps / 1e4) * 5000,
+    netUsd: (netBps / 1e4) * 5000, flag: 0,
   };
 }
 
