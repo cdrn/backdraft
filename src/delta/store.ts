@@ -1,4 +1,6 @@
 import Database from "better-sqlite3";
+import { MAX_QUOTE_AGE_MS } from "./config.js";
+import type { LatestQuote } from "./derive/spreads.js";
 import type { Episode } from "./derive/episodes.js";
 import type { PaperEntry, PaperStats } from "./derive/paper.js";
 import type { Quote } from "./types.js";
@@ -25,6 +27,20 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_quotes_ts ON quotes(ts);
       CREATE INDEX IF NOT EXISTS idx_quotes_chain_ts ON quotes(chain, ts);
+      CREATE TABLE IF NOT EXISTS latest_tick (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        previous_id INTEGER NOT NULL
+      );
+    `);
+    this.ensureDerivedTables();
+    this.insertStmt = this.db.prepare(`
+      INSERT INTO quotes (ts, chain, venue, token_in, token_out, amount_in, amount_out, price, bps)
+      VALUES (@ts, @chain, @venue, @tokenIn, @tokenOut, @amountIn, @amountOut, @price, @bps)
+    `);
+  }
+
+  private ensureDerivedTables(): void {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS episodes (
         id INTEGER PRIMARY KEY,
         route TEXT NOT NULL,
@@ -43,20 +59,47 @@ export class Store {
         size REAL NOT NULL,
         expected_net_bps REAL NOT NULL,
         expected_usd REAL NOT NULL,
+        entry_buy REAL,
+        entry_cost_bps REAL,
         settled_ts INTEGER,
         realized_net_bps REAL,
         realized_usd REAL
       );
       CREATE INDEX IF NOT EXISTS idx_paper_settled ON paper_entries(settled_ts);
     `);
-    this.insertStmt = this.db.prepare(`
-      INSERT INTO quotes (ts, chain, venue, token_in, token_out, amount_in, amount_out, price, bps)
-      VALUES (@ts, @chain, @venue, @tokenIn, @tokenOut, @amountIn, @amountOut, @price, @bps)
-    `);
+    // Leave old rows intact: their original buy and transfer cost are unknown.
+    const columns = this.db.pragma("table_info(paper_entries)") as { name: string }[];
+    for (const name of ["entry_buy", "entry_cost_bps"]) {
+      if (!columns.some((column) => column.name === name)) {
+        this.db.exec(`ALTER TABLE paper_entries ADD COLUMN ${name} REAL`);
+      }
+    }
+  }
+
+  // Only the explicit backfill command replaces the active derived tables.
+  // Rename them in place so even an interrupted replay retains every row.
+  archiveForBackfill(): string {
+    const suffix = `before_${Date.now()}`;
+    this.db.transaction(() => {
+      this.db.exec(`
+        DROP INDEX idx_episodes_opened;
+        DROP INDEX idx_paper_settled;
+        ALTER TABLE episodes RENAME TO episodes_${suffix};
+        ALTER TABLE paper_entries RENAME TO paper_entries_${suffix};
+      `);
+      this.ensureDerivedTables();
+    })();
+    return suffix;
   }
 
   insert(quotes: Quote[]): void {
     const tx = this.db.transaction((rows: Quote[]) => {
+      // Never carry a missing leg over from a previous poll, even when the
+      // last successful poll was recent. An empty sweep also advances this.
+      this.db.prepare(`
+        INSERT OR REPLACE INTO latest_tick (id, previous_id)
+        VALUES (1, (SELECT COALESCE(MAX(id), 0) FROM quotes))
+      `).run();
       for (const row of rows) this.insertStmt.run(row);
     });
     tx(quotes);
@@ -74,20 +117,15 @@ export class Store {
       .all(Date.now() - minutes * 60_000, sizeUsd);
   }
 
-  latest(): unknown[] {
+  latest(now = Date.now()): LatestQuote[] {
     return this.db
       .prepare(
-        `SELECT q.ts, q.chain, q.venue, q.token_in AS tokenIn, q.token_out AS tokenOut,
-                q.amount_in AS amountIn, q.price, q.bps
-         FROM quotes q
-         JOIN (
-           SELECT chain, token_in, token_out, amount_in, MAX(ts) AS max_ts
-           FROM quotes GROUP BY chain, token_in, token_out, amount_in
-         ) m ON q.chain = m.chain AND q.token_in = m.token_in
-            AND q.token_out = m.token_out AND q.amount_in = m.amount_in
-            AND q.ts = m.max_ts`,
+        `SELECT ts, chain, venue, token_in AS tokenIn, token_out AS tokenOut,
+                amount_in AS amountIn, price, bps
+         FROM quotes WHERE id > (SELECT previous_id FROM latest_tick WHERE id = 1)
+         AND ts BETWEEN ? AND ?`,
       )
-      .all();
+      .all(now - MAX_QUOTE_AGE_MS, now) as LatestQuote[];
   }
 
   quotesSince(
@@ -182,10 +220,6 @@ export class Store {
       .run(ts, id);
   }
 
-  clearEpisodes(): void {
-    this.db.exec(`DELETE FROM episodes`);
-  }
-
   // ---- paper ledger ----
 
   private rowToPaper(r: Record<string, unknown>): PaperEntry {
@@ -196,6 +230,8 @@ export class Store {
       size: r.size as number,
       expectedNetBps: r.expected_net_bps as number,
       expectedUsd: r.expected_usd as number,
+      entryBuy: r.entry_buy as number | null,
+      entryCostBps: r.entry_cost_bps as number | null,
       settledTs: r.settled_ts as number | null,
       realizedNetBps: r.realized_net_bps as number | null,
       realizedUsd: r.realized_usd as number | null,
@@ -205,13 +241,13 @@ export class Store {
   openPaperEntry(
     e: Pick<
       PaperEntry,
-      "openedTs" | "route" | "size" | "expectedNetBps" | "expectedUsd"
+      "openedTs" | "route" | "size" | "expectedNetBps" | "expectedUsd" | "entryBuy" | "entryCostBps"
     >,
   ): void {
     this.db
       .prepare(
-        `INSERT INTO paper_entries (opened_ts, route, size, expected_net_bps, expected_usd)
-         VALUES (@openedTs, @route, @size, @expectedNetBps, @expectedUsd)`,
+        `INSERT INTO paper_entries (opened_ts, route, size, expected_net_bps, expected_usd, entry_buy, entry_cost_bps)
+         VALUES (@openedTs, @route, @size, @expectedNetBps, @expectedUsd, @entryBuy, @entryCostBps)`,
       )
       .run(e as never);
   }
@@ -227,8 +263,8 @@ export class Store {
   settlePaperEntry(
     id: number,
     settledTs: number,
-    realizedNetBps: number,
-    realizedUsd: number,
+    realizedNetBps: number | null,
+    realizedUsd: number | null,
   ): void {
     this.db
       .prepare(
@@ -248,45 +284,28 @@ export class Store {
     ).map((r) => this.rowToPaper(r));
   }
 
-  clearPaperEntries(): void {
-    this.db.exec(`DELETE FROM paper_entries`);
-  }
-
   paperStats(): PaperStats {
-    const settled = this.db
-      .prepare(`SELECT * FROM paper_entries WHERE settled_ts IS NOT NULL`)
-      .all() as Record<string, unknown>[];
-    const pending = (
-      this.db
-        .prepare(`SELECT COUNT(*) c FROM paper_entries WHERE settled_ts IS NULL`)
-        .get() as { c: number }
-    ).c;
-    const n = settled.length;
-    if (n === 0) {
-      return {
-        settled: 0,
-        pending,
-        meanExpectedBps: 0,
-        meanRealizedBps: 0,
-        meanSlippageBps: 0,
-        hitRate: 0,
-        realizedUsdTotal: 0,
-      };
-    }
-    const exp = settled.map((r) => r.expected_net_bps as number);
-    const real = settled.map((r) => r.realized_net_bps as number);
-    const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
-    return {
-      settled: n,
-      pending,
-      meanExpectedBps: mean(exp),
-      meanRealizedBps: mean(real),
-      meanSlippageBps: mean(exp) - mean(real),
-      hitRate: real.filter((x) => x > 0).length / n,
-      realizedUsdTotal: settled.reduce(
-        (s, r) => s + (r.realized_usd as number),
-        0,
-      ),
-    };
+    // Report only comparable fills. Legacy repricings and missing quotes
+    // remain queryable, but neither is a measured gain or loss.
+    return this.db.prepare(`
+      WITH classified AS (
+        SELECT *, CASE
+          WHEN settled_ts IS NULL THEN 'pending'
+          WHEN realized_net_bps IS NULL OR realized_net_bps = -9999 OR realized_usd IS NULL THEN 'unfilled'
+          WHEN entry_buy IS NULL OR entry_cost_bps IS NULL THEN 'legacy'
+          ELSE 'filled' END AS outcome
+        FROM paper_entries
+      )
+      SELECT COUNT(*) FILTER (WHERE outcome = 'filled') AS settled,
+             COUNT(*) FILTER (WHERE outcome = 'pending') AS pending,
+             COUNT(*) FILTER (WHERE outcome = 'unfilled') AS unfilled,
+             COUNT(*) FILTER (WHERE outcome = 'legacy') AS legacy,
+             COALESCE(AVG(expected_net_bps) FILTER (WHERE outcome = 'filled'), 0) AS meanExpectedBps,
+             COALESCE(AVG(realized_net_bps) FILTER (WHERE outcome = 'filled'), 0) AS meanRealizedBps,
+             COALESCE(AVG(expected_net_bps - realized_net_bps) FILTER (WHERE outcome = 'filled'), 0) AS meanSlippageBps,
+             COALESCE(AVG(realized_net_bps > 0) FILTER (WHERE outcome = 'filled'), 0) AS hitRate,
+             TOTAL(realized_usd) FILTER (WHERE outcome = 'filled') AS realizedUsdTotal
+      FROM classified
+    `).get() as PaperStats;
   }
 }

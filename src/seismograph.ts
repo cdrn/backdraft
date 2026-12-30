@@ -2,11 +2,10 @@
 //   delta   stablecoin cross-chain basis        :4747
 //   funding cross-venue perp funding basis      :4748
 //   spread  CEX↔DEX realizable spread           :4750
-// They share nothing but the poll-and-store pattern; each keeps its own
-// SQLite DB and HTTP port. One container because all three are calm poll
-// loops on the same image that redeploy together.
+//   cycle   same-chain USDC round trips        :4751
 
 import "dotenv/config";
+import { startCycle } from "./cycle/server.js";
 
 import { startCollector as startDeltaCollector } from "./delta/collector.js";
 import { startServer as startDeltaServer } from "./delta/server.js";
@@ -25,7 +24,7 @@ import { DB_PATH as SPREAD_DB_PATH } from "./spread/config.js";
 
 const enabled = (name: string) => (process.env[`ENABLE_${name.toUpperCase()}`] ?? "true") !== "false";
 
-console.log("Backdraft Seismographs — delta + funding + spread\n");
+console.log("Backdraft Seismographs — delta + funding + spread + cycle\n");
 
 if (enabled("delta")) {
   const delta = new DeltaStore(DELTA_DB_PATH);
@@ -44,3 +43,5 @@ if (enabled("spread")) {
   const collector = startSpreadCollector(spread);
   startSpreadServer(spread, collector);
 }
+
+if (enabled("cycle")) startCycle();

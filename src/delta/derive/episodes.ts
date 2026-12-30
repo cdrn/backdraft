@@ -1,3 +1,4 @@
+import { MAX_QUOTE_AGE_MS } from "../config.js";
 import type { Store } from "../store.js";
 import type { BoardCell } from "./spreads.js";
 
@@ -35,33 +36,38 @@ export class EpisodeDetector {
   }
 
   update(cells: BoardCell[], ts: number): void {
-    // state machine runs on the best net bps per route; peak dollars are
-    // tracked from the best positive-net dollar cell, which may be a
-    // different (larger) size
-    const bestBps = new Map<string, BoardCell>();
-    const bestUsd = new Map<string, BoardCell>();
+    // Only compare dollar returns among cells that actually clear the
+    // threshold. Keep peak dollars, bps and size from the very same quote.
+    const best = new Map<string, BoardCell>();
     for (const c of cells) {
+      if (c.indicative) continue;
       const route = `${c.pair} ${c.from}→${c.to}`;
-      const b = bestBps.get(route);
-      if (!b || c.netBps > b.netBps) bestBps.set(route, c);
-      if (c.netBps > 0) {
-        const u = bestUsd.get(route);
-        if (!u || c.netUsd > u.netUsd) bestUsd.set(route, c);
+      const prev = best.get(route);
+      if (!prev || (c.netBps >= this.openBps
+        ? prev.netBps < this.openBps || c.netUsd > prev.netUsd
+        : c.netBps > prev.netBps)) best.set(route, c);
+    }
+
+    // A missing or invalid market is not a live episode and not an observed
+    // price reversal. Retire it at its last observation without an alert.
+    for (const [route, ep] of this.open) {
+      if (!best.has(route) || ts - ep.lastTs > MAX_QUOTE_AGE_MS) {
+        this.store.closeEpisode(ep.id, ep.lastTs);
+        this.open.delete(route);
       }
     }
 
-    for (const [route, cell] of bestBps) {
+    for (const [route, cell] of best) {
       const ep = this.open.get(route);
-      const usd = bestUsd.get(route);
       if (ep) {
         if (cell.netBps < this.closeBps) {
           this.store.closeEpisode(ep.id, ts);
           this.open.delete(route);
           this.handlers.onClose?.(ep, ts);
-        } else if (usd && usd.netUsd > ep.peakUsd) {
-          ep.peakBps = Math.max(ep.peakBps, cell.netBps);
-          ep.peakSize = usd.size;
-          ep.peakUsd = usd.netUsd;
+        } else if (cell.netBps >= this.openBps && cell.netUsd > ep.peakUsd) {
+          ep.peakBps = cell.netBps;
+          ep.peakSize = cell.size;
+          ep.peakUsd = cell.netUsd;
           ep.lastTs = ts;
           this.store.updateEpisodePeak(ep);
         } else {
@@ -73,8 +79,8 @@ export class EpisodeDetector {
           route,
           openedTs: ts,
           peakBps: cell.netBps,
-          peakSize: usd?.size ?? cell.size,
-          peakUsd: usd?.netUsd ?? cell.netUsd,
+          peakSize: cell.size,
+          peakUsd: cell.netUsd,
           lastTs: ts,
         });
         this.open.set(route, created);

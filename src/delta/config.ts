@@ -24,6 +24,11 @@ export const POLL_INTERVAL_MS = Number(
   process.env.DELTA_POLL_INTERVAL_MS ?? 60_000,
 );
 
+// A full sequential sweep can take most of a poll. The two directions of
+// one pair are much closer together and must agree within half a poll.
+export const MAX_QUOTE_AGE_MS = Math.min(90_000, 2 * POLL_INTERVAL_MS);
+export const MAX_QUOTE_SKEW_MS = Math.min(30_000, POLL_INTERVAL_MS / 2);
+
 // A swap leg whose price degrades more than this from the smallest size to
 // the quoted size is treated as a thin pool (no real liquidity), not a
 // tradeable dislocation. Keeps deep depegs, drops empty-pool fantasy.

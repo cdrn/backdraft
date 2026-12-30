@@ -87,14 +87,16 @@ export function startCollector(store: Store): void {
     }
     running = true;
     startedAt = Date.now();
+    const tickStart = startedAt;
     try {
       const results = await Promise.all(quoters.map(collectChain));
+      if (tickStart !== startedAt) return; // superseded by the stall reset
       const quotes = results.flat();
       store.insert(quotes);
-      const board = computeBoard(quotes, chains, SIZES_USD);
       const now = Date.now();
+      const board = computeBoard(quotes, chains, SIZES_USD, now);
       detector.update(board, now);
-      paper.update(board, now);
+      paper.update(board, now, quotes);
       const summary = quotes
         .filter((q) => q.amountIn === 100_000 && q.tokenIn === "USDC")
         .map((q) => `${q.chain} ${q.bps.toFixed(2)}bps`)
@@ -103,7 +105,7 @@ export function startCollector(store: Store): void {
         `[tick] ${quotes.length} quotes  USDC->USDT @100k: ${summary}`,
       );
     } finally {
-      running = false;
+      if (tickStart === startedAt) running = false;
     }
   };
 

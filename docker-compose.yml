@@ -1,5 +1,5 @@
 services:
-  # All three seismographs — delta (:4747), funding (:4748), spread (:4750) —
+  # Delta (:4747), funding (:4748), spread (:4750), cycle (:4751)
   # in one process. Each keeps its own SQLite DB under /app/data. No paid
   # RPC: every data source is a keyless public endpoint.
   seismograph:
@@ -11,10 +11,12 @@ services:
       - DELTA_DB_PATH=/app/data/delta.db
       - FUNDING_DB_PATH=/app/data/funding.db
       - SPREAD_DB_PATH=/app/data/spread.db
+      - CYCLE_DB_PATH=/app/data/cycle.db
     ports:
       - "127.0.0.1:4747:4747"
       - "127.0.0.1:4748:4748"
       - "127.0.0.1:4750:4750"
+      - "127.0.0.1:4751:4751"
     volumes:
       - seismograph-data:/app/data
 

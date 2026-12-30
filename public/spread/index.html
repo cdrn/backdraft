@@ -189,9 +189,9 @@ function renderHero(board) {
   const pairSeg=document.getElementById("seg-pair");
   const pairs=[...new Set(board.map(c=>c.pair))].sort();
   if (pairSeg.children.length!==pairs.length+1) pairSeg.innerHTML=`<button data-v="all" class="${state.pair==="all"?"on":""}">all</button>`+pairs.map(p=>`<button data-v="${p}" class="${state.pair===p?"on":""}">${p}</button>`).join("");
-  let best=null; for (const c of board) { if (c.flag||c.size!==state.size||!routeOk(c.route)) continue; if (!best||c.netBps>best.netBps) best=c; }
+  let best=null; for (const c of board) { if (!c.paperEligible||c.size!==state.size||!routeOk(c.route)) continue; if (!best||c.netBps>best.netBps) best=c; }
   const a=document.getElementById("hero-action"), v=document.getElementById("hero-via"), bps=document.getElementById("hero-bps"), usd=document.getElementById("hero-usd");
-  if (!best) { a.textContent="no data yet"; v.textContent=""; bps.textContent="—"; usd.textContent=""; return; }
+  if (!best) { a.textContent="No eligible quote"; v.textContent="Wrapper and perp basis are research only."; bps.textContent="—"; usd.textContent=""; return; }
   const px=(x)=>x>=100?x.toFixed(2):x>=1?x.toFixed(4):x.toPrecision(4);
   a.innerHTML = `Buy <span class="buy">${best.pair} on ${venueName(best.buy)}</span><br>→ sell on <span class="sell">${venueName(best.sell)}</span> ${kindTag(best.kind)}`;
   v.innerHTML = `buy ${px(best.buyPx)} · sell ${px(best.sellPx)} · gross ${fmtBps(best.grossBps)} bps<br>cost ${best.costBps.toFixed(1)} bps = fee ${best.feeBps.toFixed(1)} + gas ${best.gasBps.toFixed(2)} + rebalance ${best.rebalBps.toFixed(2)}`;
@@ -218,7 +218,7 @@ function renderRoutes(stats, board) {
   if (!rows.length){ tb.innerHTML=`<tr><td colspan="9" class="dim" style="text-align:center;padding:20px">collecting…</td></tr>`; return; }
   tb.innerHTML=rows.map(r=>{ const f=fl.get(r.route); return `<tr class="${f&&r.currentNetBps==null?"unv":""}">
     <td>${prettyRoute(r.route)}${r.openNow?'<span class="live-pill">live</span>':""}${f?unvTag(f):""}</td>
-    <td>${kindTag(r.kind||kindOfRoute(r.route))}</td>
+    <td>${kindTag(r.kind||kindOfRoute(r.route))}${r.route.startsWith("BTC ")&&["dex→cex","cex→dex"].includes(r.kind)?' <span class="kind">wrapper basis</span>':""}</td>
     ${f&&r.currentNetBps==null?`<td class="dim" title="flagged cell, not counted">${fmtBps(f.netBps)}</td>`:`<td class="${heat(r.currentNetBps)}">${fmtBps(r.currentNetBps)}</td>`}
     <td><span class="bar" style="width:${Math.round(r.positiveShare*60)}px"></span>${(r.positiveShare*100).toFixed(1)}%</td>
     <td class="${r.p50Bps>0?"pos":"dim"}">${fmtBps(r.p50Bps)}</td>
@@ -300,15 +300,19 @@ cvNet.addEventListener("mouseleave",()=>{tip.style.display="none";drawNet();});
 async function refresh(){ try{
   const status=await fetch("/api/status").then(r=>r.json()); renderStatus(status);
   const mins = state.days===1?120:360;
-  const [board,stats,series,paper,eps,evs]=await Promise.all([
-    fetch("/api/board").then(r=>r.json()),
+  const board=await fetch("/api/board").then(r=>r.json());
+  renderHero(board);
+  const seriesParams=new URLSearchParams({minutes:mins,size:state.size});
+  const leaders=board.filter(c=>c.paperEligible&&c.size===state.size&&routeOk(c.route)).sort((a,b)=>b.netBps-a.netBps).slice(0,6);
+  for(const row of leaders)seriesParams.append("route",row.route);
+  const [stats,series,paper,eps,evs]=await Promise.all([
     fetch(`/api/stats?days=${state.days}&size=${state.size}`).then(r=>r.json()),
-    fetch(`/api/series?minutes=${mins}&size=${state.size}`).then(r=>r.json()),
+    leaders.length?fetch(`/api/series?${seriesParams}`).then(r=>r.json()):{},
     fetch(`/api/paper?days=${state.days}&limit=1`).then(r=>r.json()),
     fetch("/api/episodes?limit=25").then(r=>r.json()),
     fetch("/api/events?limit=25").then(r=>r.json()),
   ]);
-  renderHero(board); renderRoutes(stats,board); renderNet(series); renderPaper(paper); renderEpisodes(eps); renderEvents(evs);
+  renderRoutes(stats,board); renderNet(series); renderPaper(paper); renderEpisodes(eps); renderEvents(evs);
   document.getElementById("updated").textContent="updated "+new Date().toLocaleTimeString()+" · "+status.ticks24h+" ticks / 24h";
 }catch(e){ document.getElementById("updated").textContent="signal lost"; } }
 

@@ -1,9 +1,10 @@
 # Backdraft
 
-Cross-venue dislocation seismographs. Three instruments share one process, one image and one pattern — **poll keyless public endpoints, record the executable price, subtract the real cost to act, paper-trade the residual, and only then decide whether it's worth acting on**:
+Four paper-only market monitors share one process. They poll public endpoints and estimate opportunities after costs. Quotes are not fills, and results across instruments are independent experiments, not one portfolio.
 
 | module | question | sources | port |
 |---|---|---|---|
+| **`cycle`** | Does a two-swap or three-swap USDC loop clear a dollar floor on one block, and does it survive a later block? | Base and Arbitrum DEX quoters | `:4751` |
 | **`delta`** | Is the same dollar-stablecoin cheaper on one chain than another, net of bridging? | KyberSwap (ETH/Base/Arb), Jupiter (Solana), Uniswap v4 (Robinhood Chain) | `:4747` |
 | **`funding`** | Is one perp venue paying to hold a side the others aren't, net of fees and book impact? | Hyperliquid, dYdX, OKX, Paradex, Arcus | `:4748` |
 | **`spread`** | Is the spread between any two venues on the same asset positive after exchange fee, gas and impact — and does it survive landing late? CEX↔DEX, same-chain DEX↔DEX (atomic), CEX↔CEX | Coinbase, OKX, (Binance); Uniswap V3/V4, Aerodrome, PancakeSwap on Base; Uniswap V3/V4, Camelot, PancakeSwap, Sushi on Arbitrum | `:4750` |
@@ -11,6 +12,18 @@ Cross-venue dislocation seismographs. Three instruments share one process, one i
 Nothing here costs money to run. Every data source is a keyless public endpoint and every on-chain quote is an `eth_call` against a public RPC — the spread module packs an entire tick's quotes into a handful of Multicall3 calls per chain.
 
 The original contract-deployment scanner / MEV executor that this repo started as is retired. It burned ~97 CU/s of Alchemy watching three chains' blocks, and the 34-hour forensic pass found zero cross-DEX spreads above 5 bps and one real honeypot with ~$395 of victim inflow. Its code lives on the `archive/scanner-2026-11` branch.
+
+## cycle — same-chain USDC loops
+
+`npm run cycle` serves the dashboard at `http://localhost:4751/` and JSON at `/api/status`. It rotates through $250, $500, $1k, $2.5k, $5k and $9k on each chain, one size per scan (default 10 seconds). Assets: USDC, USDT, DAI, USDe, WETH and cbBTC on Base or WBTC on Arbitrum. Pools with no working quote are skipped. No wallet, approval or transaction is involved.
+
+Each quote uses the previous leg's exact integer output. A path never reuses a pool. Calls are pinned to one RPC block per chain and the block hash is checked again before recording. This models sequential quotes, not a full transaction simulation. Pool fees and price impact are in the quotes. Gas uses `SPREAD_GAS_USD_BASE` / `SPREAD_GAS_USD_ARBITRUM` per leg; `SPREAD_ATOMIC_TIP_BPS` and `CYCLE_BUFFER_BPS` (2) are charged once per loop.
+
+The signal log records candidates netting at least `CYCLE_MIN_NET_USD` ($3). Gross above 3% is flagged. Only the best eligible candidate across both chains gets a paper recheck: **survived** means the identical pools still cleared the floor on a later block, **faded** means they did not, **unavailable** means no timely comparable quote. Other qualifying paths are **observed**, not added to a P&L. The board holds the latest scan by size; history is bounded to 90 days of hourly counts and 30 days / 50,000 signals.
+
+## Paper safeguards
+
+Spread excludes perp and BTC wrapper basis from actionable signals. Its current paper results start with the capital-limited ledger; earlier rows remain in SQLite. Funding requires measured book depth on both actual venues, persistent direction and projected fee recovery by the minimum hold. Synthetic spot is indicative only. These are separate research ledgers. Do not run a backfill on a live database; replay can replace derived history.
 
 ## spread — cross-venue realizable spread
 
@@ -67,7 +80,7 @@ cp .env.example .env     # everything optional; defaults are public endpoints
 npm run dev              # all three modules, tsx watch
 ```
 
-Per module: `npm run spread` / `npm run delta` / `npm run funding` (dev) or `npm run start:<module>` (built). `ENABLE_DELTA|FUNDING|SPREAD=false` drops one from the combined process. Each module keeps its own SQLite DB.
+Per module: `npm run cycle` / `npm run spread` / `npm run delta` / `npm run funding` (dev) or `npm run start:<module>` (built). `ENABLE_DELTA|FUNDING|SPREAD|CYCLE=false` drops one from the combined process. Each module keeps its own SQLite DB.
 
 ```bash
 npm test                 # node:test via tsx — book walk and spread math
@@ -77,7 +90,7 @@ npm run build            # tsc → dist/
 ## Deployment
 
 ```bash
-docker compose up -d     # seismograph container (3 ports on localhost) + watchtower
+docker compose up -d     # seismograph container (4 ports on localhost) + watchtower
 ```
 
 Push to master → CI typechecks, tests, builds the image → Watchtower pulls and restarts.
@@ -86,7 +99,8 @@ Push to master → CI typechecks, tests, builds the image → Watchtower pulls a
 
 ```
 src/
-  seismograph.ts         combined entry (delta + funding + spread)
+  seismograph.ts         combined entry (delta + funding + spread + cycle)
+  cycle/                 block-pinned USDC loops and paper rechecks
   delta/                 stablecoin cross-chain basis
     collector.ts         polls executable quotes across chains
     quoters/             kyber (EVM), jupiter (Solana), hood-v4 (Robinhood Chain)

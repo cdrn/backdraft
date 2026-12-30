@@ -15,6 +15,8 @@
     "funding": "tsx src/funding/main.ts",
     "start:funding": "node dist/funding/main.js",
     "spread": "tsx src/spread/main.ts",
+    "cycle": "tsx src/cycle/main.ts",
+    "start:cycle": "node dist/cycle/main.js",
     "spread:backfill": "tsx src/spread/backfill.ts",
     "start:spread": "node dist/spread/main.js"
   },

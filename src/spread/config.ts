@@ -193,7 +193,7 @@ export const CHAINS: ChainConfig[] = [
 // checksummed: viem rejects a mixed-case address with a wrong checksum
 // (cast doesn't, so a cast-verified address can still fail here). Uniswap
 // V4 quotes native ETH (currency 0x0), handled in the quoter.
-const ALL_DEXES: DexConfig[] = [
+export const ALL_DEXES: DexConfig[] = [
   // ---- Base ----
   {
     id: "base/uni",
@@ -301,7 +301,7 @@ export interface PairConfig {
 // books that lag. Every pair needs at least one CEX listing (the CEX mid is
 // the reference price the DEX quotes are sized off). A pair with no pool on
 // a DEX simply yields no quotes there.
-const ALL_PAIRS: PairConfig[] = [
+export const ALL_PAIRS: PairConfig[] = [
   {
     pair: "ETH",
     tokens: {

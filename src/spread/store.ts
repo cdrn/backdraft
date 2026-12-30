@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { POLL_INTERVAL_MS } from "./config.js";
 import type { Episode } from "./derive/episodes.js";
 import type { SpreadEvent } from "./derive/events.js";
 import type { PaperEntry, PaperStats } from "./derive/paper.js";
@@ -26,6 +27,7 @@ export class Store {
   private insChainTick: Database.Statement;
   private insMark: Database.Statement;
   private insCell: Database.Statement;
+  private setLiveTick: Database.Statement;
   private upHour: Database.Statement;
   private upHist: Database.Statement;
   private insEvent: Database.Statement;
@@ -94,6 +96,11 @@ export class Store {
       -- is one sequential pass over cells (once, at the first start).
       CREATE INDEX IF NOT EXISTS idx_cells_flag_ts ON cells(ts) WHERE flag = 1;
       CREATE INDEX IF NOT EXISTS idx_cells_route_size_ts ON cells(route, size, ts);
+      -- Only insertTick publishes live data. A tick without cells/marks
+      -- explicitly removes the previous snapshot, even across restarts.
+      CREATE TABLE IF NOT EXISTS spread_live (
+        id INTEGER PRIMARY KEY CHECK (id = 1), cell_ts INTEGER, mark_ts INTEGER
+      );
       -- Hourly rollups of cells, maintained on insert. Stats read these, never
       -- the cells table: a week of cells is ~8M rows and the box has 1 GB.
       CREATE TABLE IF NOT EXISTS cell_hour (
@@ -125,11 +132,17 @@ export class Store {
         size REAL NOT NULL,
         expected_net_bps REAL NOT NULL,
         expected_usd REAL NOT NULL,
+        reserved_usd REAL,
         settled_ts INTEGER,
         realized_net_bps REAL,
         realized_usd REAL
       );
       CREATE INDEX IF NOT EXISTS idx_paper_settled ON paper_entries(settled_ts);
+      CREATE INDEX IF NOT EXISTS idx_paper_current_opened ON paper_entries(opened_ts)
+        WHERE reserved_usd IS NOT NULL AND settled_ts IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS paper_above (
+        route TEXT PRIMARY KEY
+      ) WITHOUT ROWID;
       -- Market-wide events (derive/events.ts). AUTOINCREMENT so a backfill that
       -- rebuilds events never reuses an id that event_ticks still points at.
       CREATE TABLE IF NOT EXISTS events (
@@ -160,7 +173,7 @@ export class Store {
         PRIMARY KEY (event_id, ts)
       );
     `);
-    this.ensureRollups();
+    this.setLiveTick = this.db.prepare(`INSERT OR REPLACE INTO spread_live (id, cell_ts, mark_ts) VALUES (1, ?, ?)`);
     this.insBook = this.db.prepare(
       `INSERT INTO books (ts, venue, symbol, bids, asks) VALUES (?, ?, ?, ?, ?)`,
     );
@@ -201,36 +214,38 @@ export class Store {
     );
   }
 
-  // Schema v1 (2026-11-02) had chain/cex/dir cells and no `dex` on quotes.
-  // Raw tables are the source of truth, so: add the column, tag old quotes
-  // as Uniswap (the only DEX v1 quoted), and drop every derived table —
-  // routes are keyed differently now. `npm run spread:backfill` rebuilds.
+  // Never rewrite raw history or rebuild rollups on collector startup.
+  // v1 quotes (no dex) are interpreted as Uniswap at replay time.
   private migrate(): void {
     const cols = (t: string) =>
       (this.db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
     if (!cols("dex_quotes").includes("dex")) {
       this.db.exec(`ALTER TABLE dex_quotes ADD COLUMN dex TEXT NOT NULL DEFAULT ''`);
     }
-    this.db.exec(`UPDATE dex_quotes SET dex = chain || '/uni' WHERE dex = ''`);
     const cellCols = cols("cells");
     if (cellCols.length && !cellCols.includes("kind")) {
-      console.warn("[spread:store] v1 cells schema found — dropping derived tables; run spread:backfill");
-      this.db.exec(`DROP TABLE cells; DROP TABLE IF EXISTS episodes; DROP TABLE IF EXISTS paper_entries;`);
+      // v1 chain/cex/dir route keys are incompatible. Archive the old
+      // tables together and free index names for the new, empty tables.
+      this.db.transaction(() => {
+        for (const table of ["cells", "episodes", "paper_entries"]) {
+          if (cols(table).length) this.db.exec(`ALTER TABLE ${table} RENAME TO ${table}_v1`);
+        }
+        this.db.exec(`
+          DROP INDEX IF EXISTS idx_cells_ts;
+          DROP INDEX IF EXISTS idx_cells_flag_ts;
+          DROP INDEX IF EXISTS idx_cells_route_size_ts;
+          DROP INDEX IF EXISTS idx_episodes_opened;
+          DROP INDEX IF EXISTS idx_paper_settled;
+        `);
+      })();
     } else if (cellCols.length && !cellCols.includes("flag")) {
-      // Schema-only in SQLite (constant default): instant on an 11 GB table.
       this.db.exec(`ALTER TABLE cells ADD COLUMN flag INTEGER NOT NULL DEFAULT 0`);
     }
-  }
-
-  // Rollups are derived; an older DB has cells but no rollups.
-  private ensureRollups(): void {
-    const hasRollup = (this.db.prepare(`SELECT 1 FROM cell_hour LIMIT 1`).get() as unknown) !== undefined;
-    const hasCells = (this.db.prepare(`SELECT 1 FROM cells LIMIT 1`).get() as unknown) !== undefined;
-    if (hasCells && !hasRollup) {
-      console.log("[spread:store] building hourly rollups from cells (one-off, minutes on a small box)");
-      const t = Date.now();
-      this.rebuildRollups();
-      console.log(`[spread:store] rollups built in ${Math.round((Date.now() - t) / 1000)}s`);
+    // NULL distinguishes the old, uncapped ledger. Keep its rows in SQLite
+    // but never settle an old order or mix its results into the new sample.
+    const paperCols = cols("paper_entries");
+    if (paperCols.length && !paperCols.includes("reserved_usd")) {
+      this.db.exec(`ALTER TABLE paper_entries ADD COLUMN reserved_usd REAL`);
     }
   }
 
@@ -264,6 +279,7 @@ export class Store {
       for (const t of chainTicks) this.insChainTick.run(t);
       for (const m of marks) this.insMark.run(m);
       for (const c of cells) this.addCell(c);
+      this.setLiveTick.run(cells[0]?.ts ?? null, marks[0]?.ts ?? null);
     })();
   }
 
@@ -274,7 +290,7 @@ export class Store {
   }
 
   clearCells(): void {
-    this.db.exec(`DELETE FROM cells; DELETE FROM cell_hour; DELETE FROM cell_hist`);
+    this.db.exec(`DELETE FROM spread_live; DELETE FROM cells; DELETE FROM cell_hour; DELETE FROM cell_hist`);
   }
 
   // ---- raw replay ----
@@ -305,7 +321,8 @@ export class Store {
     }));
     const quotes = this.db
       .prepare(
-        `SELECT ts, chain, dex, pair, dir, amount_in AS amountIn, amount_out AS amountOut, fee_tier AS feeTier
+        `SELECT ts, chain, CASE WHEN dex = '' THEN chain || '/uni' ELSE dex END AS dex,
+                pair, dir, amount_in AS amountIn, amount_out AS amountOut, fee_tier AS feeTier
          FROM dex_quotes WHERE ts >= ? AND ts < ? ORDER BY ts`,
       )
       .all(fromTs, toTs) as DexQuote[];
@@ -342,16 +359,19 @@ export class Store {
     };
   }
 
-  // Latest cell per (route, size), flagged ones included (flag set) so the
-  // dashboard can grey them; anything ranking them must skip flag = 1.
+  // A missing route or size must not inherit its last good price. Expire
+  // the whole snapshot if the collector stalls for three poll intervals.
+  private liveTs(column: "cell_ts" | "mark_ts"): number | null {
+    const ts = this.db.prepare(`SELECT ${column} FROM spread_live WHERE id = 1`).pluck().get() as number | null | undefined;
+    if (ts == null) return null;
+    const age = Date.now() - ts;
+    return age >= 0 && age < 3 * POLL_INTERVAL_MS ? ts : null;
+  }
+
   latestCells(): Cell[] {
-    const rows = this.db
-      .prepare(
-        `SELECT c.* FROM cells c
-         JOIN (SELECT route, size, MAX(ts) AS max_ts FROM cells GROUP BY route, size) m
-           ON c.route = m.route AND c.size = m.size AND c.ts = m.max_ts`,
-      )
-      .all() as Record<string, unknown>[];
+    const ts = this.liveTs("cell_ts");
+    if (ts === null) return [];
+    const rows = this.db.prepare(`SELECT * FROM cells WHERE ts = ?`).all(ts) as Record<string, unknown>[];
     return rows.map((r) => this.rowToCell(r));
   }
 
@@ -395,12 +415,15 @@ export class Store {
          FROM cell_hour WHERE hour >= ? AND size = ? GROUP BY route`,
       )
       .all(fromHour, size) as { route: string; pair: string; kind: Kind; ticks: number; pos: number; maxBps: number }[];
+    // The histogram is keyed by (route,size,hour,bucket). Supply the
+    // leading key so a seven-day dashboard doesn't page in a year's data.
     const hist = this.db
       .prepare(
-        `SELECT route, bucket, SUM(n) AS n FROM cell_hist WHERE hour >= ? AND size = ?
+        `SELECT route, bucket, SUM(n) AS n FROM cell_hist
+         WHERE route IN (SELECT value FROM json_each(?)) AND size = ? AND hour >= ?
          GROUP BY route, bucket ORDER BY route, bucket`,
       )
-      .all(fromHour, size) as { route: string; bucket: number; n: number }[];
+      .all(JSON.stringify(hours.map(h => h.route)), size, fromHour) as { route: string; bucket: number; n: number }[];
     const byRoute = new Map<string, { bucket: number; n: number }[]>();
     for (const h of hist) (byRoute.get(h.route) ?? byRoute.set(h.route, []).get(h.route)!).push(h);
     const quantile = (route: string, total: number, q: number): number => {
@@ -412,12 +435,12 @@ export class Store {
       }
       return NaN;
     };
-    const latest = this.db.prepare(`SELECT MAX(ts) AS ts FROM cells WHERE size = ?`).get(size) as { ts: number | null };
+    const latest = this.liveTs("cell_ts");
     const current = new Map(
-      latest.ts === null
+      latest === null
         ? []
         : (
-            this.db.prepare(`SELECT route, MAX(net_bps) AS netBps FROM cells WHERE ts = ? AND size = ? AND flag = 0 GROUP BY route`).all(latest.ts, size) as {
+            this.db.prepare(`SELECT route, MAX(net_bps) AS netBps FROM cells WHERE ts = ? AND size = ? AND flag = 0 GROUP BY route`).all(latest, size) as {
               route: string;
               netBps: number;
             }[]
@@ -437,24 +460,28 @@ export class Store {
   }
 
   latestMarks(): PerpMark[] {
+    const ts = this.liveTs("mark_ts");
+    if (ts === null) return [];
     return this.db
-      .prepare(
-        `SELECT ts, venue, pair, mark, oracle, funding_hourly AS fundingHourly FROM perp_marks
-         WHERE ts = (SELECT MAX(ts) FROM perp_marks)`,
-      )
-      .all() as PerpMark[];
+      .prepare(`SELECT ts, venue, pair, mark, oracle, funding_hourly AS fundingHourly FROM perp_marks WHERE ts = ?`)
+      .all(ts) as PerpMark[];
   }
 
-  // Per-route net series at one size: best net per tick.
-  routeSeries(minutes: number, size: number): Record<string, { ts: number; netBps: number }[]> {
-    const rows = this.db
-      .prepare(
-        `SELECT route, ts, MAX(net_bps) AS netBps FROM cells
-         WHERE ts >= ? AND size = ? AND flag = 0 GROUP BY route, ts ORDER BY ts`,
-      )
-      .all(Date.now() - minutes * 60_000, size) as { route: string; ts: number; netBps: number }[];
+  // Scan the requested window in time order. SQL GROUP BY route,ts makes
+  // SQLite walk the entire route index on the production DB, stalling polls.
+  routeSeries(minutes: number, size: number, routes?: string[]): Record<string, { ts: number; netBps: number }[]> {
+    const selected = routes?.length ? `AND route IN (${routes.map(() => "?").join(",")})` : "";
+    const rows = this.db.prepare<[number, number, ...string[]], { route: string; ts: number; netBps: number }>(
+      `SELECT route, ts, net_bps AS netBps FROM cells INDEXED BY idx_cells_ts
+       WHERE ts >= ? AND size = ? AND flag = 0 ${selected} ORDER BY ts`,
+    ).iterate(Date.now() - minutes * 60_000, size, ...(routes ?? []));
     const out: Record<string, { ts: number; netBps: number }[]> = {};
-    for (const r of rows) (out[r.route] ??= []).push({ ts: r.ts, netBps: r.netBps });
+    for (const r of rows) {
+      const points = out[r.route] ??= [];
+      const last = points.at(-1);
+      if (last?.ts === r.ts) last.netBps = Math.max(last.netBps, r.netBps);
+      else points.push({ ts: r.ts, netBps: r.netBps });
+    }
     return out;
   }
 
@@ -669,6 +696,19 @@ export class Store {
 
   // ---- paper ledger ----
 
+  // The route latches and the trades they gate must commit together.
+  paperTick(update: () => void): void {
+    this.db.transaction(update).immediate();
+  }
+
+  paperAbove(): Set<string> {
+    return new Set(this.db.prepare(`SELECT route FROM paper_above`).pluck().all() as string[]);
+  }
+
+  setPaperAbove(route: string, above: boolean): void {
+    this.db.prepare(above ? `INSERT INTO paper_above VALUES (?)` : `DELETE FROM paper_above WHERE route = ?`).run(route);
+  }
+
   private rowToPaper(r: Record<string, unknown>): PaperEntry {
     return {
       id: r.id as number,
@@ -677,6 +717,7 @@ export class Store {
       size: r.size as number,
       expectedNetBps: r.expected_net_bps as number,
       expectedUsd: r.expected_usd as number,
+      reservedUsd: r.reserved_usd as number,
       settledTs: r.settled_ts as number | null,
       realizedNetBps: r.realized_net_bps as number | null,
       realizedUsd: r.realized_usd as number | null,
@@ -684,19 +725,19 @@ export class Store {
   }
 
   openPaperEntry(
-    e: Pick<PaperEntry, "openedTs" | "route" | "size" | "expectedNetBps" | "expectedUsd">,
+    e: Pick<PaperEntry, "openedTs" | "route" | "size" | "expectedNetBps" | "expectedUsd" | "reservedUsd">,
   ): void {
     this.db
       .prepare(
-        `INSERT INTO paper_entries (opened_ts, route, size, expected_net_bps, expected_usd)
-         VALUES (@openedTs, @route, @size, @expectedNetBps, @expectedUsd)`,
+        `INSERT INTO paper_entries (opened_ts, route, size, expected_net_bps, expected_usd, reserved_usd)
+         VALUES (@openedTs, @route, @size, @expectedNetBps, @expectedUsd, @reservedUsd)`,
       )
       .run(e as never);
   }
 
   pendingPaperEntries(): PaperEntry[] {
     return (
-      this.db.prepare(`SELECT * FROM paper_entries WHERE settled_ts IS NULL`).all() as Record<
+      this.db.prepare(`SELECT * FROM paper_entries WHERE settled_ts IS NULL AND reserved_usd IS NOT NULL`).all() as Record<
         string,
         unknown
       >[]
@@ -712,7 +753,8 @@ export class Store {
   ): void {
     this.db
       .prepare(
-        `UPDATE paper_entries SET settled_ts = ?, realized_net_bps = ?, realized_usd = ? WHERE id = ?`,
+        `UPDATE paper_entries SET settled_ts = ?, realized_net_bps = ?, realized_usd = ?
+         WHERE id = ? AND settled_ts IS NULL AND reserved_usd IS NOT NULL`,
       )
       .run(settledTs, realizedNetBps, realizedUsd, id);
   }
@@ -721,40 +763,37 @@ export class Store {
     return (
       this.db
         .prepare(
-          `SELECT * FROM paper_entries WHERE settled_ts IS NOT NULL ORDER BY opened_ts DESC LIMIT ?`,
+          `SELECT * FROM paper_entries WHERE settled_ts IS NOT NULL AND reserved_usd IS NOT NULL
+           ORDER BY opened_ts DESC, id DESC LIMIT ?`,
         )
         .all(limit) as Record<string, unknown>[]
     ).map((r) => this.rowToPaper(r));
   }
 
   clearPaperEntries(): void {
-    this.db.exec(`DELETE FROM paper_entries`);
+    this.db.transaction(() => {
+      this.db.exec(`DELETE FROM paper_above; DELETE FROM paper_entries WHERE reserved_usd IS NOT NULL`);
+    })();
   }
 
   paperStats(sinceTs = 0): PaperStats {
-    const settled = this.db
-      .prepare(`SELECT * FROM paper_entries WHERE settled_ts IS NOT NULL AND opened_ts >= ?`)
-      .all(sinceTs) as Record<string, unknown>[];
-    const pending = (
-      this.db.prepare(`SELECT COUNT(*) c FROM paper_entries WHERE settled_ts IS NULL`).get() as {
-        c: number;
-      }
-    ).c;
-    const filled = settled.filter((r) => r.realized_net_bps !== null);
-    const n = filled.length;
-    const mean = (a: number[]) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
-    const exp = filled.map((r) => r.expected_net_bps as number);
-    const real = filled.map((r) => r.realized_net_bps as number);
+    const stats = this.db.prepare(`
+      SELECT COUNT(*) AS settled, COUNT(realized_net_bps) AS filled,
+             COALESCE(AVG(expected_net_bps) FILTER (WHERE realized_net_bps IS NOT NULL), 0) AS meanExpectedBps,
+             COALESCE(AVG(realized_net_bps), 0) AS meanRealizedBps,
+             COALESCE(AVG(realized_net_bps > 0), 0) AS hitRate,
+             TOTAL(realized_usd) AS realizedUsdTotal
+      FROM paper_entries
+      WHERE settled_ts IS NOT NULL AND reserved_usd IS NOT NULL AND opened_ts >= ?
+    `).get(sinceTs) as Omit<PaperStats, "pending" | "unfillable" | "latencyTaxBps">;
+    const pending = this.db.prepare(`
+      SELECT COUNT(*) FROM paper_entries WHERE settled_ts IS NULL AND reserved_usd IS NOT NULL
+    `).pluck().get() as number;
     return {
-      settled: settled.length,
-      filled: n,
-      unfillable: settled.length - n,
+      ...stats,
       pending,
-      meanExpectedBps: mean(exp),
-      meanRealizedBps: mean(real),
-      latencyTaxBps: mean(exp) - mean(real),
-      hitRate: n ? real.filter((x) => x > 0).length / n : 0,
-      realizedUsdTotal: filled.reduce((s, r) => s + (r.realized_usd as number), 0),
+      unfillable: stats.settled - stats.filled,
+      latencyTaxBps: stats.meanExpectedBps - stats.meanRealizedBps,
     };
   }
 }

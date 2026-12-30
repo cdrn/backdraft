@@ -15,7 +15,7 @@ const CHAIN_PATH: Record<string, string> = {
 interface KyberRouteResponse {
   code: number;
   message: string;
-  data?: { routeSummary?: { amountOut?: string } };
+  data?: { routeSummary?: { amountIn: string; amountOut: string; tokenIn: string; tokenOut: string } };
 }
 
 export class KyberQuoter implements Quoter {
@@ -52,11 +52,13 @@ export class KyberQuoter implements Quoter {
     });
     if (!res.ok) throw new Error(`kyber ${res.status}`);
     const body = (await res.json()) as KyberRouteResponse;
-    const out = body.data?.routeSummary?.amountOut;
-    if (!out) return null;
+    const route = body.data?.routeSummary;
+    if (!route || route.amountIn !== amountIn ||
+        route.tokenIn?.toLowerCase() !== inTok.address.toLowerCase() ||
+        route.tokenOut?.toLowerCase() !== outTok.address.toLowerCase()) return null;
 
-    const amountOut = Number(out) / 10 ** outTok.decimals;
-    if (amountOut === 0) return null;
+    const amountOut = Number(route.amountOut) / 10 ** outTok.decimals;
+    if (!Number.isFinite(amountOut) || amountOut <= 0) return null;
     const price = amountOut / amountUsd;
     return {
       ts: Date.now(),

@@ -38,7 +38,7 @@ export class DeltaAlert {
   async alertOpen(ep: Episode) {
     await this.send(
       [
-        `📈 <b>Delta episode OPEN — ${ep.route}</b>`,
+        `<b>Delta paper episode OPEN — ${ep.route}</b>`,
         ``,
         `<b>Net:</b> +${ep.peakBps.toFixed(2)} bps`,
         `<b>Best size:</b> $${ep.peakSize.toLocaleString()}`,
@@ -51,7 +51,7 @@ export class DeltaAlert {
     const durMin = (ts - ep.openedTs) / 60_000;
     await this.send(
       [
-        `📉 <b>Delta episode closed — ${ep.route}</b>`,
+        `<b>Delta paper episode closed — ${ep.route}</b>`,
         ``,
         `<b>Duration:</b> ${durMin >= 60 ? `${(durMin / 60).toFixed(1)} h` : `${Math.max(1, Math.round(durMin))} min`}`,
         `<b>Peak:</b> +${ep.peakBps.toFixed(2)} bps · $${ep.peakUsd.toFixed(2)}/trip @ $${ep.peakSize.toLocaleString()}`,

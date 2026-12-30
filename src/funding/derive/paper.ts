@@ -1,4 +1,5 @@
 import {
+  FUNDING_POLL_INTERVAL_MS,
   CLOSE_CONFIRM_TICKS,
   DISPERSION_CLOSE_PCT,
   DISPERSION_OPEN_PCT,
@@ -69,7 +70,7 @@ export class PaperLedger {
   // in-memory anti-whipsaw state (resets on restart, which is safe — counters
   // just re-accumulate before any action fires).
   private posState = new Map<number, { smoothed: number; belowTicks: number }>();
-  private aboveOpenTicks = new Map<string, number>();
+  private confirmation = new Map<string, { ts: number; ticks: number }>();
 
   constructor(
     private store: Store,
@@ -160,20 +161,21 @@ export class PaperLedger {
 
     // 2. open a position for each symbol clearing the open threshold that has
     //    no open position yet. Need marks on both legs to track basis.
-    const openSymbols = new Set(
-      this.store.openPaperPositions().map((p) => p.symbol),
-    );
-    for (const c of board) {
-      // track persistence: how many consecutive ticks this opportunity has
-      // held above the open threshold. Reset the moment it drops.
-      const above = c.netAnnPct >= this.openPct;
-      this.aboveOpenTicks.set(
-        c.symbol,
-        above ? (this.aboveOpenTicks.get(c.symbol) ?? 0) + 1 : 0,
-      );
-      if (!above || openSymbols.has(c.symbol)) continue;
-      // require the edge to have PERSISTED, not just spiked this tick
-      if ((this.aboveOpenTicks.get(c.symbol) ?? 0) < OPEN_CONFIRM_TICKS) continue;
+    const open = this.store.openPaperPositions();
+    let reserved = open.reduce((total, p) => total + 2 * p.notional, 0);
+    const openSymbols = new Set(open.map(p => p.symbol));
+    const previous = this.confirmation;
+    this.confirmation = new Map();
+    for (const { symbol, perp } of board) {
+      // A synthetic spot winner must not mask a valid perp pair.
+      if (!perp || openSymbols.has(symbol) || reserved + 2 * this.notional > 10_000) continue;
+      const c = { symbol, ...perp };
+      const short = imp(c.shortVenue, c.symbol);
+      const long = imp(c.longVenue, c.symbol);
+      if (!short?.spreadBps || !long?.spreadBps || short.spreadBps < 0 || long.spreadBps < 0) continue;
+      const shortExit = legFillBps(short, c.shortVenue, "buy", this.notional);
+      const longExit = legFillBps(long, c.longVenue, "sell", this.notional);
+      if (shortExit.thin || longExit.thin || c.netAnnPct < this.openPct) continue;
       const s = snap(c.shortVenue, c.symbol);
       const l = snap(c.longVenue, c.symbol);
       if (!s?.markPx || !l?.markPx) continue;
@@ -184,6 +186,13 @@ export class PaperLedger {
       const buyLong = legFillBps(imp(c.longVenue, c.symbol), c.longVenue, "buy", this.notional);
       if (sellShort.thin || buyLong.thin) continue;
       const entryFee = ((sellShort.bps + buyLong.bps) / 10_000) * this.notional;
+      const feesBps = sellShort.bps + buyLong.bps + shortExit.bps + longExit.bps;
+      if (c.grossAnnPct * 100 * MIN_HOLD_HOURS / 8760 <= feesBps) continue;
+      const key = `${c.symbol}|${c.shortVenue}|${c.longVenue}`;
+      const prev = previous.get(key);
+      const ticks = prev && ts - prev.ts < FUNDING_POLL_INTERVAL_MS * 1.5 ? prev.ticks + 1 : 1;
+      this.confirmation.set(key, { ts, ticks });
+      if (ticks < OPEN_CONFIRM_TICKS) continue;
       this.store.openPaperPosition({
         symbol: c.symbol,
         shortVenue: c.shortVenue,
@@ -201,6 +210,7 @@ export class PaperLedger {
         feePaid: entryFee,
       });
       openSymbols.add(c.symbol);
+      reserved += 2 * this.notional;
     }
   }
 }

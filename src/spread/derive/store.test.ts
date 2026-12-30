@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import Database from "better-sqlite3";
+import { POLL_INTERVAL_MS } from "../config.js";
 import { Store } from "../store.js";
 import { EventDetector } from "./events.js";
 import type { Cell } from "../types.js";
@@ -31,6 +36,37 @@ test("flagged cells are stored and queryable, but kept out of rollups, stats and
   const board = store.latestCells();
   assert.equal(board.find((c) => c.route === "ETH base/aero→okx")!.flag, 1);
   assert.equal(board.find((c) => c.route === "ETH base/uni→okx")!.flag, 0);
+});
+
+test("board, current stats and marks only reflect the latest live tick, even when empty", () => {
+  const store = new Store(":memory:");
+  const now = Date.now();
+  const mark = { ts: now - 100, venue: "hl-perp", pair: "ETH", mark: 1, oracle: 1, fundingHourly: 0 };
+  store.insertTick([], [], [cell(now - 100, "A", 30)], [], [mark]);
+  assert.deepEqual(store.latestMarks(), [mark]);
+  store.insertTick([], [], [{ ...cell(now, "B", 7), size: 1000 }]);
+  assert.deepEqual(store.latestCells().map((c) => c.route), ["B"]);
+  assert.equal(store.routeAgg(now - 1000, 5000)[0].currentNetBps, null);
+  assert.deepEqual(store.latestMarks(), []);
+  store.insertTick([], [], []);
+  assert.deepEqual(store.latestCells(), []);
+  assert.equal(store.routeAgg(now - 1000, 1000)[0].currentNetBps, null);
+  assert.equal(store.cellsSince(now - 1000).length, 2);
+});
+
+test("collector stalls and historical replay cannot publish stale prices", () => {
+  const store = new Store(":memory:");
+  const ts = Date.now() - 3 * POLL_INTERVAL_MS;
+  store.insertTick([], [], [cell(ts, "A", 30)], [], [
+    { ts, venue: "hl-perp", pair: "ETH", mark: 1, oracle: 1, fundingHourly: 0 },
+  ]);
+  assert.deepEqual(store.latestMarks(), []);
+  assert.deepEqual(store.latestCells(), []);
+  assert.equal(store.routeAgg(ts, 5000)[0].currentNetBps, null);
+  store.clearCells();
+  store.insertCells([cell(Date.now(), "A", 20)]);
+  assert.deepEqual(store.latestCells(), []);
+  assert.equal(store.routeAgg(ts, 5000)[0].currentNetBps, null);
 });
 
 test("flagged queries use the partial index", () => {
@@ -110,11 +146,7 @@ test("backfill re-links a capture to the rebuilt event covering it", () => {
   assert.equal(ev.nTicks, 2);
 });
 
-test("migration adds the flag column to an existing cells table", async () => {
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const Database = (await import("better-sqlite3")).default;
+test("migration adds the flag column without replaying or publishing old cells", () => {
   const dir = mkdtempSync(join(tmpdir(), "spread-mig-"));
   const path = join(dir, "s.db");
   try {
@@ -126,10 +158,71 @@ test("migration adds the flag column to an existing cells table", async () => {
       VALUES (1, 'ETH', 'dex→cex', 'base/uni', 'okx', 'ETH base/uni→okx', 5000, 1, 1, 1, 0, 0, 0, 0, 1, 0.5);`);
     old.close();
     const store = new Store(path);
-    assert.equal(store.latestCells()[0].flag, 0);
+    assert.equal(store.cellsSince(0)[0].flag, 0);
+    assert.deepEqual(store.latestCells(), []);
+    assert.deepEqual(store.routeAgg(0, 5000), []);
     store.insertCells([cell(2, "ETH base/uni→okx", 900, 1)]);
     assert.equal(store.flaggedCount(0), 1);
     new Store(path); // idempotent
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v1 tables are archived before migration; old quotes replay without a history rewrite", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spread-v1-"));
+  const path = join(dir, "s.db");
+  try {
+    const old = new Database(path);
+    old.exec(`
+      CREATE TABLE dex_quotes (id INTEGER PRIMARY KEY, ts INTEGER, chain TEXT, pair TEXT,
+        dir TEXT, amount_in REAL, amount_out REAL, fee_tier INTEGER);
+      INSERT INTO dex_quotes VALUES (1, 10, 'base', 'ETH', 'buy', 100, 1, 500);
+      CREATE TRIGGER protect_quotes BEFORE UPDATE ON dex_quotes BEGIN SELECT RAISE(ABORT, 'history rewritten'); END;
+      CREATE TABLE cells (ts INTEGER, chain TEXT, cex TEXT, dir TEXT);
+      CREATE INDEX idx_cells_ts ON cells(ts);
+      INSERT INTO cells VALUES (10, 'base', 'okx', 'buy');
+      CREATE TABLE paper_entries (id INTEGER PRIMARY KEY, settled_ts INTEGER);
+      CREATE INDEX idx_paper_settled ON paper_entries(settled_ts);
+      INSERT INTO paper_entries VALUES (1, 10);
+    `);
+    old.close();
+    const store = new Store(path);
+    assert.equal(store.rawBetween(0, 20).quotes[0].dex, "base/uni");
+    store.insertCells([cell(20, "A", 5)]);
+    const reopened = new Store(path);
+    assert.equal(reopened.cellsSince(0)[0].route, "A");
+    assert.equal(reopened.rawBetween(0, 20).quotes[0].dex, "base/uni");
+    const db = new Database(path, { readonly: true });
+    assert.equal(db.prepare("SELECT chain FROM cells_v1").pluck().get(), "base");
+    assert.equal(db.prepare("SELECT settled_ts FROM paper_entries_v1").pluck().get(), 10);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("uncapped paper history is retained but never settled, counted or replayed as current", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spread-paper-mig-"));
+  const path = join(dir, "s.db");
+  try {
+    const old = new Database(path);
+    old.exec(`
+      CREATE TABLE paper_entries (id INTEGER PRIMARY KEY, opened_ts INTEGER, route TEXT, size REAL,
+        expected_net_bps REAL, expected_usd REAL, settled_ts INTEGER, realized_net_bps REAL, realized_usd REAL);
+      INSERT INTO paper_entries VALUES (1, 1, 'A', 100000, 10, 100, NULL, NULL, NULL);
+      INSERT INTO paper_entries VALUES (2, 2, 'B', 100000, 10, 100, 3, 10, 100);
+    `);
+    old.close();
+    const store = new Store(path);
+    assert.deepEqual(store.pendingPaperEntries(), []);
+    assert.deepEqual(store.recentPaperEntries(10), []);
+    assert.equal(store.paperStats().pending, 0);
+    assert.equal(store.paperStats().settled, 0);
+    store.clearPaperEntries();
+    const db = new Database(path, { readonly: true });
+    assert.deepEqual(db.prepare("SELECT settled_ts FROM paper_entries ORDER BY id").pluck().all(), [null, 3]);
+    db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,34 +1,11 @@
-import { routeCost } from "../costs.js";
+import { MAX_GROSS_BPS, MAX_QUOTE_AGE_MS, SIZES_USD } from "../config.js";
+import { supportedRoute } from "../costs.js";
 import type { Store } from "../store.js";
-import type { BoardCell } from "./spreads.js";
+import { QuoteBook, type BoardCell, type LatestQuote } from "./spreads.js";
 
-// Paper ledger — the honest "is this real money" test, without spending any.
-//
-// When the board shows a route clearing a threshold at tick T, we record a
-// paper entry at the price quoted then (expected profit). We then re-price the
-// SAME route/size AFTER the route's real bridge/rebalance window has elapsed
-// (cctp-fast ~2min, usdt0/oft ~5-10min, cex ~30min) and record what we'd
-// ACTUALLY have netted — because a bridge-through trade is exposed to price
-// drift for the whole transit, not just one 60s poll. The gap between expected
-// and realized is the real latency tax, scaled to how long the route takes.
-//
-// A route's bridge time is deterministic from its costs.ts corridor, so we
-// recompute it from the route string rather than storing it.
-
-// "USDC/USDT base→ethereum" → bridge minutes for that round-trip corridor.
-function bridgeMinutes(route: string): number {
-  const sp = route.indexOf(" ");
-  if (sp < 0) return 1;
-  const [base, quote] = route.slice(0, sp).split("/");
-  const [from, to] = route.slice(sp + 1).split("→");
-  if (!base || !quote || !from || !to) return 1;
-  return routeCost(base, quote, from, to).minutes;
-}
-
-// Stop waiting for a route to reappear this long past its bridge window — past
-// this, the dislocation is gone and we settle at whatever's there (or
-// unfillable). Keeps pending entries from living forever on a quote gap.
-const SETTLE_GRACE_MIN = 15;
+// Entry spends base on the source chain immediately. Only the destination
+// sale is exposed to transit; never substitute another size or a new buy.
+const SETTLE_GRACE_MS = 15 * 60_000;
 
 export interface PaperEntry {
   id: number;
@@ -37,6 +14,8 @@ export interface PaperEntry {
   size: number;
   expectedNetBps: number;
   expectedUsd: number;
+  entryBuy: number | null; // null on legacy trades that repriced both legs
+  entryCostBps: number | null;
   settledTs: number | null;
   realizedNetBps: number | null;
   realizedUsd: number | null;
@@ -45,6 +24,8 @@ export interface PaperEntry {
 export interface PaperStats {
   settled: number;
   pending: number;
+  unfilled: number;
+  legacy: number;
   meanExpectedBps: number;
   meanRealizedBps: number;
   meanSlippageBps: number;
@@ -58,59 +39,57 @@ export class PaperLedger {
     private entryThresholdBps: number,
   ) {}
 
-  // Best cell per route at a given tick's board.
-  private bestPerRoute(cells: BoardCell[]): Map<string, BoardCell> {
-    const best = new Map<string, BoardCell>();
-    for (const c of cells) {
-      const route = `${c.pair} ${c.from}→${c.to}`;
-      const prev = best.get(route);
-      if (!prev || c.netBps > prev.netBps) best.set(route, c);
-    }
-    return best;
-  }
-
-  update(cells: BoardCell[], ts: number): void {
-    const best = this.bestPerRoute(cells);
-
-    // A route can hold at most ONE in-flight paper position at a time. A
-    // standing cross-chain basis (e.g. USDT persistently cheaper on Base than
-    // Ethereum) is a single dislocation, not a fresh capture every 60s poll —
-    // modelling it as the latter stacks hundreds of $100k trades on one offset
-    // and manufactures PnL that no finite-capital, finite-depth trader could
-    // realise. We open once, hold until the bridge window settles it, and only
-    // then is the route free to re-enter if the basis is still there.
+  update(cells: BoardCell[], ts: number, quotes?: LatestQuote[]): void {
     const pendingRoutes = new Set<string>();
-
-    // 1. settle entries whose route has had time to actually complete — i.e.
-    //    the real bridge/rebalance window has elapsed since open. Re-price the
-    //    same route now: does the dislocation survive the transit?
+    let book: QuoteBook | undefined;
     for (const e of this.store.pendingPaperEntries()) {
-      const elapsedMin = (ts - e.openedTs) / 60_000;
-      const matureMin = bridgeMinutes(e.route);
-      if (elapsedMin < matureMin) {
-        pendingRoutes.add(e.route); // still mid-bridge — route is occupied
+      const rc = supportedRoute(e.route);
+      if (!rc || e.entryBuy === null || e.entryCostBps === null) {
+        // No safe settlement for an assumed rail or a pre-migration entry.
+        this.store.settlePaperEntry(e.id, ts, null, null);
         continue;
       }
-      const cell = best.get(e.route);
-      if (!cell && elapsedMin < matureMin + SETTLE_GRACE_MIN) {
-        pendingRoutes.add(e.route); // gap — retry, route still occupied
+
+      const arrival = e.openedTs + rc.minutes * 60_000;
+      const deadline = arrival + SETTLE_GRACE_MS;
+      if (ts < arrival) {
+        pendingRoutes.add(e.route);
         continue;
       }
-      const realizedBps = cell ? cell.netBps : -9999; // gone past grace = unfillable
-      this.store.settlePaperEntry(
-        e.id,
-        ts,
-        realizedBps,
-        (realizedBps / 10_000) * e.size,
+
+      // A board cell already contains a validated exit. If the source leg
+      // has vanished or gone bad, check the destination quotes on their own.
+      const cell = cells.find(
+        (c) => !c.indicative && c.size === e.size && `${c.pair} ${c.from}→${c.to}` === e.route,
       );
+      let sell = cell?.sellPrice;
+      let sellTs = cell?.sellTs;
+      if (!cell && quotes) {
+        book ??= new QuoteBook(quotes, ts, Math.min(...SIZES_USD));
+        const [pair, chains] = e.route.split(" ");
+        const [base, quote] = pair.split("/");
+        const exit = book.leg(chains.split("→")[1], quote, base, e.size);
+        sell = exit?.price;
+        sellTs = exit?.ts;
+      }
+
+      if (sell !== undefined && sellTs !== undefined && sellTs >= arrival &&
+          sellTs <= deadline && sellTs <= ts && ts - sellTs <= MAX_QUOTE_AGE_MS) {
+        const grossBps = (e.entryBuy * sell - 1) * 10_000;
+        if (Math.abs(grossBps) <= MAX_GROSS_BPS) {
+          const netBps = grossBps - e.entryCostBps;
+          this.store.settlePaperEntry(e.id, sellTs, netBps, (netBps / 10_000) * e.size);
+          continue;
+        }
+      }
+      if (ts < deadline) pendingRoutes.add(e.route);
+      else this.store.settlePaperEntry(e.id, ts, null, null);
     }
 
-    // 2. open new entries for routes currently above the entry threshold,
-    //    at the size with the best net dollars — but never a route that
-    //    already has a position in flight (set above).
+    // One in-flight position per route, at the best qualifying dollar size.
     const bySize = new Map<string, BoardCell>();
     for (const c of cells) {
-      if (c.netBps < this.entryThresholdBps) continue;
+      if (c.indicative || c.netBps < this.entryThresholdBps) continue;
       const route = `${c.pair} ${c.from}→${c.to}`;
       if (pendingRoutes.has(route)) continue;
       const prev = bySize.get(route);
@@ -121,6 +100,8 @@ export class PaperLedger {
         openedTs: ts,
         route,
         size: c.size,
+        entryBuy: c.buyPrice,
+        entryCostBps: c.costBps,
         expectedNetBps: c.netBps,
         expectedUsd: c.netUsd,
       });

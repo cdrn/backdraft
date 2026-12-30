@@ -20,6 +20,7 @@
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { EVM_CHAINS } from "../config.js";
 import { routeCost, type RouteCost } from "../costs.js";
+import { computeBoard } from "../derive/spreads.js";
 import { KyberQuoter } from "../quoters/kyber.js";
 
 // ---- knobs (env-overridable) ----
@@ -56,10 +57,17 @@ function ensureLogs() {
 
 // one basis read → gross + net (net = gross − per-clip gas; swap fees are in the quote)
 async function readNet(): Promise<{ gross: number; net: number } | null> {
-  const buy = await base.quote("USDC", "USDT", CLIP_USD);
-  const sell = await exit.quote("USDT", "USDC", CLIP_USD);
-  if (!buy || !sell) return null;
-  const gross = (buy.price * sell.price - 1) * 10_000;
+  const quotes = [];
+  for (const venue of [base, exit]) {
+    const buy = await venue.quote("USDC", "USDT", CLIP_USD);
+    const sell = await venue.quote("USDT", "USDC", CLIP_USD);
+    if (!buy || !sell) return null;
+    quotes.push(buy, sell);
+  }
+  const cell = computeBoard(quotes, ["base", EXIT_CHAIN], [CLIP_USD])
+    .find((c) => c.from === "base");
+  if (!cell) return null;
+  const gross = cell.grossBps;
   return { gross, net: gross - GAS_BPS };
 }
 
@@ -90,6 +98,7 @@ async function tick(): Promise<void> {
 
   if (!r) { log("skip", "no-quote"); streak = 0; return; }
   const g = r.gross.toFixed(2), n = r.net.toFixed(2);
+  if (rc.indicative) { log("indicative", "unverified-rebalance", g, n); return; }
 
   // depeg / glitch guard — real edge is ~12bps; a huge print means a leg is off-peg
   if (Math.abs(r.gross) > SUSPICIOUS_BPS) { log("halt", "suspicious-spread", g, n); streak = 0; return; }

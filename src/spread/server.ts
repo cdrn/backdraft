@@ -20,6 +20,7 @@ import {
 } from "./config.js";
 import { cexFeeBps } from "./costs.js";
 import { routeStats } from "./derive/stats.js";
+import { isPaperEligible } from "./derive/spreads.js";
 import type { Store } from "./store.js";
 
 function json(res: ServerResponse, body: unknown): void {
@@ -51,10 +52,11 @@ export function startServer(store: Store, collector?: Collector): void {
     const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
     const num = (k: string, d: number) => Number(url.searchParams.get(k) ?? d);
 
-    if (url.pathname === "/api/board") return json(res, store.latestCells());
+    if (url.pathname === "/api/board")
+      return json(res, store.latestCells().map(c => ({ ...c, paperEligible: isPaperEligible(c) })));
 
     if (url.pathname === "/api/series")
-      return json(res, store.routeSeries(num("minutes", 60), num("size", SIZES_USD[0])));
+      return json(res, store.routeSeries(num("minutes", 60), num("size", SIZES_USD[0]), url.searchParams.getAll("route").slice(0, 6)));
 
     if (url.pathname === "/api/stats")
       return json(res, routeStats(store, num("days", 7), num("size", SIZES_USD[0])));

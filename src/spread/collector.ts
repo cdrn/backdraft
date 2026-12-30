@@ -20,16 +20,16 @@ import {
   ROUTE_KINDS,
   SIZES_USD,
 } from "./config.js";
-import { mid, trimLevels } from "./derive/book.js";
+import { BookHistory, trimLevels } from "./derive/book.js";
 import { EpisodeDetector } from "./derive/episodes.js";
 import { EventDetector, type SpreadEvent } from "./derive/events.js";
 import { PaperLedger } from "./derive/paper.js";
-import { bestPerRoute, computeCells, staleChains } from "./derive/spreads.js";
+import { bestPerRoute, computeCells, isPaperEligible, referenceMid, signalCells, staleChains } from "./derive/spreads.js";
 import { ChainQuoter, type QuoteRequest } from "./quoters/evm.js";
 import type { Store } from "./store.js";
 import { HyperliquidPerps } from "./venues/hyperliquid.js";
 import { buildVenues } from "./venues/index.js";
-import type { Book, Cell, ChainTick, DexQuote, PerpMark } from "./types.js";
+import { kindOf, type Book, type Cell, type ChainTick, type DexQuote, type PerpMark } from "./types.js";
 
 // One tick's raw inputs as captured for an event: wide-trimmed books, and
 // only the cells that matter (qualifying or flagged). Serialised only when
@@ -62,6 +62,7 @@ const BOOK_USD_CAP = 2 * Math.max(...SIZES_USD);
 
 export class Collector {
   private venues = buildVenues(CEX_VENUES);
+  private bookHistory = new BookHistory();
   private quoters = CHAINS.map((c) => new ChainQuoter(c, DEXES, PAIRS)).filter((q) => q.dexes.length);
   private perps = PERP_VENUES.includes("hl") ? new HyperliquidPerps() : null;
   private alert = new SpreadAlert();
@@ -82,7 +83,9 @@ export class Collector {
   constructor(private store: Store) {
     this.detector = new EpisodeDetector(store, EPISODE_OPEN_BPS, EPISODE_CLOSE_BPS, {
       onOpen: (ep) => void this.alert.alertOpen(ep),
-      onClose: (ep, ts) => void this.alert.alertClose(ep, ts),
+      onClose: (ep, ts) => {
+        if (eligibleRoute(ep.route)) void this.alert.alertClose(ep, ts);
+      },
     });
     const resume = store.openEvent();
     this.events = new EventDetector(
@@ -97,7 +100,7 @@ export class Collector {
         onClose: (ev) => {
           this.alert.suppressed = false;
           console.log(`[spread] EVENT #${ev.id} CLOSED after ${Math.round((ev.lastTs - ev.openedTs) / 1000)}s  ${eventLine(ev)}`);
-          void this.alert.alertEventClose(ev);
+          if (eligibleRoute(ev.peakRoute)) void this.alert.alertEventClose(ev);
         },
       },
       resume,
@@ -127,9 +130,7 @@ export class Collector {
     }
   }
 
-  // Untrimmed: the caller trims twice (BOOK_USD_CAP for the books table,
-  // EVENT_BOOK_USD_CAP for event capture) and drops these.
-  private async fetchBooks(): Promise<Book[]> {
+  private async fetchBooks(): Promise<{ books: Book[]; wideBooks: Book[] }> {
     const jobs: Promise<Book | null>[] = [];
     const owners: string[] = [];
     for (const v of this.venues) {
@@ -142,17 +143,26 @@ export class Collector {
     }
     const settled = await Promise.allSettled(jobs);
     const books: Book[] = [];
+    const wideBooks: Book[] = [];
+    const now = Date.now();
     const failed = new Set<string>();
     settled.forEach((r, i) => {
-      if (r.status === "fulfilled") {
-        if (r.value) books.push(r.value);
-      } else {
+      if (r.status === "rejected") {
         failed.add(owners[i]);
         this.mark(owners[i], r.reason);
+        return;
       }
+      if (!r.value) return;
+      const book = trimBook(r.value, BOOK_USD_CAP, 20);
+      if (!this.bookHistory.accept(book, now)) return;
+      books.push(book);
+      wideBooks.push(trimBook(r.value, EVENT_BOOK_USD_CAP, 200));
     });
-    for (const v of this.venues) if (!failed.has(v.name)) this.mark(v.name, null);
-    return books;
+    for (const v of this.venues) {
+      if (failed.has(v.name)) continue;
+      this.mark(v.name, books.some((b) => b.venue === v.name) ? null : new Error("no fresh trading books"));
+    }
+    return { books, wideBooks };
   }
 
   // Pools are discovered lazily and refreshed hourly; a failed discovery
@@ -177,18 +187,9 @@ export class Collector {
   }
 
   private async fetchQuotes(books: Book[]): Promise<DexQuote[]> {
-    // reference mid per pair = mean of venue mids
-    const refMid = new Map<string, number>();
-    for (const p of PAIRS) {
-      const mids = books
-        .filter((b) => p.cex[b.venue] === b.symbol)
-        .map((b) => mid(b.bids, b.asks))
-        .filter((m): m is number => m !== null);
-      if (mids.length) refMid.set(p.pair, mids.reduce((s, x) => s + x, 0) / mids.length);
-    }
     const reqs: QuoteRequest[] = [];
     for (const p of PAIRS) {
-      const m = refMid.get(p.pair);
+      const m = referenceMid(books, p);
       if (!m) continue;
       for (const size of SIZES_USD) {
         reqs.push({ pair: p.pair, dir: "buy", amountIn: size });
@@ -239,9 +240,7 @@ export class Collector {
     this.startedAt = Date.now();
     try {
       await this.maybeDiscover();
-      const [fullBooks, marks] = await Promise.all([this.fetchBooks(), this.fetchMarks()]);
-      const books = fullBooks.map((b) => trimBook(b, BOOK_USD_CAP, 20));
-      const wideBooks = fullBooks.map((b) => trimBook(b, EVENT_BOOK_USD_CAP, 200));
+      const [{ books, wideBooks }, marks] = await Promise.all([this.fetchBooks(), this.fetchMarks()]);
       const quotes = await this.fetchQuotes(books);
       const ts = Date.now();
       const chainTicks = this.quoters.flatMap((q) => (q.lastBlock && q.lastBlock.ts >= this.startedAt ? [q.lastBlock] : []));
@@ -250,22 +249,21 @@ export class Collector {
       const cells = computeCells(books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, marks);
       this.store.insertTick(books, quotes, cells, chainTicks, marks);
       // events first: an event opening this tick mutes this tick's episode alerts
-      const ev = this.events.update(cells, ts);
+      const { eligible, events } = signalCells(cells);
+      const ev = this.events.update(events, ts);
       this.capture(ev.captureId, ev.opened, {
         ts,
         books: wideBooks,
         quotes,
         chainTicks,
         marks,
-        cells: cells.filter((c) => c.flag || c.netBps >= EVENT_BPS),
+        cells: events.filter((c) => c.flag || c.netBps >= EVENT_BPS),
       });
-      // flagged cells are on record, never in episodes / paper / the log line
-      const clean = cells.filter((c) => !c.flag);
-      this.detector.update(clean, ts);
-      this.paper.update(clean, ts);
+      this.detector.update(eligible, ts);
+      this.paper.update(eligible, ts);
       this.maybePrune();
-      const nFlagged = cells.length - clean.length;
-      const best = [...bestPerRoute(clean).values()].sort((a, b) => b.netBps - a.netBps);
+      const nFlagged = events.length - eligible.length;
+      const best = [...bestPerRoute(eligible).values()].sort((a, b) => b.netBps - a.netBps);
       const top = best.slice(0, 3).map((c) => `${c.route} ${c.netBps >= 0 ? "+" : ""}${c.netBps.toFixed(1)}`).join("  ");
       const lag = chainTicks.map((t) => `${t.chain} ${(t.lagMs / 1000).toFixed(0)}s`).join(" ");
       console.log(`[spread] ${books.length} books  ${quotes.length} quotes  ${marks.length} marks  ${cells.length} cells${nFlagged ? ` (${nFlagged} flagged)` : ""}  lag ${lag || "—"}${stale.size ? `  STALE ${[...stale].join(",")}` : ""}  best: ${top || "—"}`);
@@ -303,6 +301,14 @@ export function startCollector(store: Store): Collector {
   const c = new Collector(store);
   c.start();
   return c;
+}
+
+// Episodes/events resumed from an older build may have a research-only
+// peak. Let them close normally without sending a profit alert on restart.
+function eligibleRoute(route: string): boolean {
+  const [pair, legs] = route.split(" ");
+  const [buy, sell] = legs.split("→");
+  return isPaperEligible({ pair, kind: kindOf(buy, sell), flag: 0 });
 }
 
 function trimBook(b: Book, usdCap: number, minLevels: number): Book {

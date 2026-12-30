@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { DeltaAlert } from "./alerts.js";
 import {
   CHAIN_NAMES,
+  MAX_QUOTE_AGE_MS,
   POLL_INTERVAL_MS,
   PORT,
   PUBLIC_DIR,
   SIZES_USD,
 } from "./config.js";
+import { supportedRoute } from "./costs.js";
 import { computeBoard, type LatestQuote } from "./derive/spreads.js";
 import type { Store } from "./store.js";
 
@@ -31,12 +33,13 @@ function routeSeries(
     buckets.get(b)!.push(r);
   }
   const out: Record<string, { ts: number; netBps: number }[]> = {};
-  for (const [bucket, quotes] of [...buckets.entries()].sort(
-    (a, b) => a[0] - b[0],
-  )) {
-    const cells = computeBoard(quotes, CHAIN_NAMES, [size]);
+  const sizes = size === SIZES_USD[0] ? [size] : [SIZES_USD[0], size];
+  for (const quotes of buckets.values()) {
+    const ts = quotes[quotes.length - 1].ts;
+    const cells = computeBoard(quotes, CHAIN_NAMES, sizes, ts);
     const bestPerRoute = new Map<string, number>();
     for (const c of cells) {
+      if (c.indicative || c.size !== size) continue;
       const route = `${c.from}→${c.to}`;
       const prev = bestPerRoute.get(route);
       if (prev === undefined || c.netBps > prev)
@@ -44,7 +47,7 @@ function routeSeries(
     }
     for (const [route, netBps] of bestPerRoute) {
       if (!out[route]) out[route] = [];
-      out[route].push({ ts: bucket * POLL_INTERVAL_MS, netBps });
+      out[route].push({ ts, netBps });
     }
   }
   return out;
@@ -52,22 +55,21 @@ function routeSeries(
 
 // Per-route deployment stats: how often does this route pay, for how long,
 // and how much — the "where do I park inventory" view.
-function routeStats(store: Store, days: number): unknown[] {
-  const episodes = store.episodesSince(Date.now() - days * 86_400_000);
-  const board = computeBoard(
-    store.latest() as LatestQuote[],
-    CHAIN_NAMES,
-    SIZES_USD,
-  );
+function routeStats(store: Store, days: number, size: number | null): unknown[] {
+  const now = Date.now();
+  const episodes = store.episodesSince(now - days * 86_400_000);
+  const board = computeBoard(store.latest(now), CHAIN_NAMES, SIZES_USD, now);
   const currentNet = new Map<string, number>();
   for (const c of board) {
-    const route = `${c.from}→${c.to}`;
+    if (c.indicative || (size !== null && c.size !== size)) continue;
+    const route = `${c.pair} ${c.from}→${c.to}`;
     const prev = currentNet.get(route);
     if (prev === undefined || c.netBps > prev) currentNet.set(route, c.netBps);
   }
 
   const byRoute = new Map<string, typeof episodes>();
   for (const ep of episodes) {
+    if (!supportedRoute(ep.route) || (size !== null && ep.peakSize !== size)) continue;
     if (!byRoute.has(ep.route)) byRoute.set(ep.route, []);
     byRoute.get(ep.route)!.push(ep);
   }
@@ -85,7 +87,7 @@ function routeStats(store: Store, days: number): unknown[] {
       route,
       currentNetBps: currentNet.get(route) ?? null,
       episodes: eps.length,
-      openNow: eps.some((e) => e.closedTs === null),
+      openNow: currentNet.has(route) && eps.some((e) => e.closedTs === null && now - e.lastTs <= MAX_QUOTE_AGE_MS),
       medianDurationMin: median,
       totalOpportunityUsd: eps.reduce((s, e) => s + e.peakUsd, 0),
       maxPeakBps: eps.length ? Math.max(...eps.map((e) => e.peakBps)) : null,
@@ -111,13 +113,16 @@ export function startServer(store: Store): void {
     if (url.pathname === "/api/board") {
       return json(
         res,
-        computeBoard(store.latest() as LatestQuote[], CHAIN_NAMES, SIZES_USD),
+        computeBoard(store.latest(), CHAIN_NAMES, SIZES_USD),
       );
     }
 
     if (url.pathname === "/api/episodes") {
       const limit = Number(url.searchParams.get("limit") ?? 50);
-      return json(res, store.recentEpisodes(limit));
+      return json(res, store.recentEpisodes(limit).map((ep) => ({
+        ...ep,
+        indicative: !supportedRoute(ep.route),
+      })));
     }
 
     if (url.pathname === "/api/route-series") {
@@ -128,21 +133,27 @@ export function startServer(store: Store): void {
 
     if (url.pathname === "/api/route-stats") {
       const days = Number(url.searchParams.get("days") ?? 7);
-      return json(res, routeStats(store, days));
+      const size = url.searchParams.get("size");
+      return json(res, routeStats(store, days, size === null ? null : Number(size)));
     }
 
     if (url.pathname === "/api/paper") {
       const limit = Number(url.searchParams.get("limit") ?? 50);
       return json(res, {
         stats: store.paperStats(),
-        entries: store.recentPaperEntries(limit),
+        entries: store.recentPaperEntries(limit).map((e) => ({
+          ...e,
+          indicative: e.entryBuy === null || !supportedRoute(e.route),
+        })),
       });
     }
 
     if (url.pathname === "/api/status") {
       return json(res, {
         telegram: alert.enabled,
-        openEpisodes: store.openEpisodes().length,
+        openEpisodes: store.openEpisodes().filter(
+          (ep) => Date.now() - ep.lastTs <= MAX_QUOTE_AGE_MS && supportedRoute(ep.route),
+        ).length,
         pollIntervalMs: POLL_INTERVAL_MS,
       });
     }

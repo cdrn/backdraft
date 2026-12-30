@@ -26,6 +26,8 @@
   .status { display:flex; gap:15px; align-items:center; font-size:11px; color:var(--dim); }
   .dot { display:inline-flex; align-items:center; gap:7px; color:var(--green); }
   .dot::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--green); }
+  .dot.idle { color:var(--dim); }
+  .dot.idle::before { background:currentColor; }
   .explainer { font-size:12px; color:var(--dim); margin:14px 2px 22px; line-height:1.65; }
   .explainer b { color:var(--txt); }
 
@@ -69,6 +71,9 @@
   table.mtx td .usd { display:block; font-size:9px; color:var(--faint); margin-top:2px; font-weight:400; }
   table.mtx td.self { background:#0e1116; color:var(--faint); }
   table.mtx td.na { color:var(--faint); }
+  table.mtx td.indicative, table.mtx td.indicative .usd { color:#d8b77b; }
+  .matrix-wrap { overflow-x:auto; }
+  table.mtx { min-width:600px; }
   /* heat */
   td.h0{color:var(--faint)} td.h1{color:#9fdcc0} td.h2{color:#5fd6a6;font-weight:700} td.h3{color:var(--green);font-weight:700;background:rgba(46,204,143,0.10)} td.hn{color:#a05a5a}
 
@@ -113,16 +118,16 @@
 <div class="wrap">
   <header class="rise">
     <div class="brand"><h1>DELTA</h1><span class="tag">stablecoin cross-chain basis</span></div>
-    <div class="status"><span id="venues">ETH · Base · Arbitrum · Solana</span><span id="poll">—</span><span class="dot" id="live">live</span></div>
+    <div class="status"><span id="venues">ETH · Base · Arb · Sol · Hood</span><span id="poll">—</span><span class="dot idle" id="live">waiting</span></div>
   </header>
   <div class="explainer rise" style="animation-delay:.03s">
-    Same dollar-stablecoin (USDC, USDT…) trades at slightly different prices on different chains. This watches all of them and finds the <b>round trip that pays</b>: buy the cheap one on chain A, move it, sell it rich on chain B, bring the dollars home. Every number is <b>net of the bridge/rebalance cost</b> — what you'd actually keep. <b>bps</b> = hundredths of a percent; <b>$/trip</b> is the profit on one round trip at the selected size.
+    <b>Paper only.</b> Compare stablecoin quotes across chains at the same notional. Net spreads subtract estimated transfer fees, not live bridge quotes. <b>Indicative</b> routes assume an unverified exchange transfer and never trigger alerts or paper trades.
   </div>
 
   <!-- HERO: the single best opportunity, in plain English -->
   <div class="panel hero rise" style="animation-delay:.06s">
     <div class="left">
-      <div class="lbl">best round trip right now</div>
+      <div class="lbl">Best positive paper route</div>
       <div class="action" id="hero-action">—</div>
       <div class="via" id="hero-via"></div>
       <div class="spark"><canvas id="cv-spark" height="46"></canvas></div>
@@ -137,35 +142,35 @@
   <div class="controls rise" style="animation-delay:.09s">
     <span class="lbl">trade size</span>
     <div class="seg" id="seg-size">
-      <button data-v="1000">$1k</button><button data-v="10000">$10k</button>
-      <button data-v="100000" class="on">$100k</button><button data-v="1000000">$1M</button>
+      <button data-v="1000">$1k</button><button data-v="10000" class="on">$10k</button>
+      <button data-v="100000">$100k</button><button data-v="1000000">$1M</button>
     </div>
   </div>
 
   <!-- MATRIX: buy chain × sell chain -->
-  <div class="sec rise" style="animation-delay:.11s">Where the money is <span class="sub2">net bps per round trip · buy down the side, sell across the top</span></div>
+  <div class="sec rise" style="animation-delay:.11s">Research board <span class="sub2">best net bps per round trip · buy down the side, sell across the top</span></div>
   <div class="panel pad matrix-wrap rise" style="animation-delay:.11s">
     <table class="mtx" id="matrix"><thead></thead><tbody></tbody></table>
   </div>
 
   <!-- top routes -->
-  <div class="sec rise" style="animation-delay:.14s">Top routes <span class="sub2">ranked by current net · last 7 days of history</span></div>
+  <div class="sec rise" style="animation-delay:.14s">Paper routes <span class="sub2">7 days · episodes peaking at the selected size</span></div>
   <div class="panel rise" style="animation-delay:.14s; margin-bottom:14px;">
     <table class="lst" id="routes"><thead><tr>
-      <th>Route</th><th>Net now</th><th>Events (7d)</th><th>Median dur.</th><th>Max peak</th><th>Σ opportunity</th>
+      <th>Route</th><th>Net now</th><th>Events (7d)</th><th>Median dur.</th><th>Max peak</th><th>Σ peaks</th>
     </tr></thead><tbody></tbody></table>
-    <div class="note">a route only matters if it <b>recurs</b> and lasts long enough to act on — median duration in <b>minutes</b> is yours to capture; <b>seconds</b> belong to bots.</div>
+    <div class="note">Historical peaks are estimates, not realized gains. Older episodes can predate quote validation.</div>
   </div>
 
   <!-- net edge over time -->
-  <div class="sec rise" style="animation-delay:.17s">Net edge over time <span class="sub2">top routes · above zero = money · hover to read</span></div>
+  <div class="sec rise" style="animation-delay:.17s">Net edge over time <span class="sub2">best modelled pair per corridor · hover to read</span></div>
   <div class="panel rise" style="animation-delay:.17s; margin-bottom:14px;">
     <div class="pad" style="padding-bottom:0;"><span class="legend" id="chart-legend"></span></div>
     <div class="chart-wrap"><canvas id="cv-net" height="240"></canvas></div>
   </div>
 
   <!-- paper ledger: the honest test -->
-  <div class="sec rise" style="animation-delay:.2s">Does the edge survive? <span class="sub2">paper ledger — quote vs what you'd actually capture a tick later</span></div>
+  <div class="sec rise" style="animation-delay:.2s">Does the edge survive? <span class="sub2">paper ledger · all sizes · quoted vs after transit</span></div>
   <div class="kpis rise" id="kpis" style="animation-delay:.2s"></div>
   <div class="panel rise" style="animation-delay:.2s">
     <div class="note" id="paper-note"></div>
@@ -181,6 +186,7 @@ const CHAINS = [
   { id:"base",     label:"Base",     short:"Base", color:"#4d8df6" },
   { id:"arbitrum", label:"Arbitrum", short:"Arb",  color:"#46c7e0" },
   { id:"solana",   label:"Solana",   short:"Sol",  color:"#c77ee0" },
+  { id:"robinhood",label:"Robinhood",short:"Hood", color:"#d8b77b" },
 ];
 const ROUTE_COLORS = ["#2ecc8f","#4d8df6","#c77ee0","#e0a64b","#46c7e0"];
 const ALERT_BPS = 3;
@@ -190,7 +196,7 @@ const fmtBps = (b) => (b==null||Number.isNaN(b)) ? "—" : (b>=0?"+":"")+b.toFix
 const fmtSize = (s) => s>=1e6 ? "$"+s/1e6+"M" : "$"+s/1e3+"k";
 const fmtUsd = (v) => (v==null) ? "—" : (v>=0?"$":"−$")+Math.abs(v).toFixed(v>=100?0:1);
 
-let state = { size:100000 };
+let state = { size:10000 };
 let lastBoard=null;
 
 // best cell per (from,to) at the selected size
@@ -206,15 +212,18 @@ function bestCells(board, size) {
 }
 
 function renderHero(board) {
-  const m = bestCells(board, state.size);
-  let best=null; for (const c of m.values()) if (!best || c.netBps>best.netBps) best=c;
+  let best=null;
+  for (const c of board) {
+    if (!c.indicative && c.size===state.size && c.netBps>0 && (!best || c.netBps>best.netBps)) best=c;
+  }
   const a=document.getElementById("hero-action"), v=document.getElementById("hero-via"), bps=document.getElementById("hero-bps"), usd=document.getElementById("hero-usd");
-  if (!best) { a.textContent="no positive route right now"; v.textContent=""; bps.textContent="—"; usd.textContent=""; return; }
+  if (!best) { a.textContent=board.length?"No positive paper route":"Waiting for fresh quotes"; v.textContent=""; bps.textContent="—"; usd.textContent=""; return null; }
   const q = best.pair.split("/")[1]; // the token you buy/move
   a.innerHTML = `<span class="ch">Buy <span class="buy">${q} on ${chById(best.from).label}</span></span><br>→ <span class="ch">sell on <span class="sell">${chById(best.to).label}</span></span>`;
   v.innerHTML = `${best.pair} · bridge ~${best.minutes} min via ${best.via}`;
   bps.textContent = fmtBps(best.netBps); bps.className = "bignum "+(best.netBps>0?"pos":"neg");
   usd.innerHTML = `<b>${fmtUsd(best.netUsd)}</b> per ${fmtSize(state.size)} round trip · gross ${fmtBps(best.grossBps)} bps, cost ${best.costBps.toFixed(1)} bps`;
+  return best;
 }
 
 function heatClass(bps) {
@@ -235,7 +244,7 @@ function renderMatrix(board) {
       if (row.id===col.id) return `<td class="self">·</td>`;
       const c = m.get(row.id+"|"+col.id);
       if (!c) return `<td class="na">—</td>`;
-      return `<td class="${heatClass(c.netBps)}"><span class="bps">${fmtBps(c.netBps)}</span><span class="usd">${fmtUsd(c.netUsd)}</span></td>`;
+      return `<td class="${c.indicative?"indicative":heatClass(c.netBps)}" title="${c.pair} · ${c.via}"><span class="bps">${fmtBps(c.netBps)}</span><span class="usd">${c.indicative?"Indicative":fmtUsd(c.netUsd)}</span></td>`;
     }).join("");
     return `<tr><th style="text-align:left;color:${row.color}">${row.label}</th>${tds}</tr>`;
   }).join("");
@@ -265,10 +274,10 @@ function renderPaper(p) {
   const s=p.stats;
   document.getElementById("kpis").innerHTML=`
     <div class="kpi"><div class="lbl">survives the lag</div><div class="v ${s.hitRate>0.8?"pos":"neg"}">${(s.hitRate*100).toFixed(0)}%</div><div class="d">${s.settled.toLocaleString()} paper trips</div></div>
-    <div class="kpi"><div class="lbl">net you'd capture</div><div class="v ${s.meanRealizedBps>0?"pos":"neg"}">${fmtBps(s.meanRealizedBps)} bps</div><div class="d">vs ${fmtBps(s.meanExpectedBps)} quoted</div></div>
+    <div class="kpi"><div class="lbl">mean paper net</div><div class="v ${s.meanRealizedBps>0?"pos":"neg"}">${fmtBps(s.meanRealizedBps)} bps</div><div class="d">vs ${fmtBps(s.meanExpectedBps)} quoted</div></div>
     <div class="kpi"><div class="lbl">latency tax</div><div class="v">${fmtBps(s.meanSlippageBps)} bps</div><div class="d">quote → fill slip</div></div>
     <div class="kpi"><div class="lbl">pending</div><div class="v">${s.pending}</div><div class="d">open paper trips</div></div>`;
-  document.getElementById("paper-note").innerHTML=`When a route clears the threshold we record the spread at quote time, then re-price one tick later — <b>realized</b> is what you'd net acting on a stale quote. <b>Inventory mode</b>: assumes capital pre-staged on both sides (instant capture). Does <b>not</b> model your own market impact or non-atomic cross-chain fills — treat as a ceiling.`;
+  document.getElementById("paper-note").innerHTML=`Each trip keeps the entry buy, applies the destination sell quote at the same notional after transit, then subtracts the modelled cost. These are estimates, not fills. Excluded: <b>${s.unfilled.toLocaleString()}</b> unfilled and <b>${s.legacy.toLocaleString()}</b> legacy repricings.`;
 }
 
 // ---- chart (reused clean engine w/ hover) ----
@@ -323,22 +332,32 @@ cvNet.addEventListener("mouseleave",()=>{tip.style.display="none";drawNet();});
 
 function redrawAll(){ if(!lastBoard)return; renderHero(lastBoard); renderMatrix(lastBoard); }
 
-async function refresh(){ try{
+let request=0;
+async function refresh(){
+  const id=++request, live=document.getElementById("live");
+  try{
   const [board,routes,spread,paper,status]=await Promise.all([
     fetch("/api/board").then(r=>r.json()),
-    fetch("/api/route-stats?days=7").then(r=>r.json()),
+    fetch(`/api/route-stats?days=7&size=${state.size}`).then(r=>r.json()),
     fetch(`/api/route-series?minutes=360&size=${state.size}`).then(r=>r.json()),
     fetch("/api/paper?limit=1").then(r=>r.json()),
     fetch("/api/status").then(r=>r.json()),
   ]);
+  if(id!==request)return;
   lastBoard=board;
-  renderHero(board); renderMatrix(board); renderRoutes(routes); renderNet(spread); renderPaper(paper);
-  // hero sparkline = best route's recent series
-  const m=bestCells(board,state.size); let best=null,bk=null; for(const [k,c] of m) if(!best||c.netBps>best.netBps){best=c;bk=c.from+"→"+c.to;}
-  const ser=spread[bk]; if(ser&&ser.length) sparkline(document.getElementById("cv-spark"),ser.map(p=>({v:p.netBps})),best.netBps>0?css("--green"):css("--red"));
+  live.textContent=board.length?"live":"waiting"; live.classList.toggle("idle",!board.length);
+  const best=renderHero(board);
+  renderMatrix(board); renderRoutes(routes); renderNet(spread); renderPaper(paper);
+  const ser=best && spread[best.from+"→"+best.to];
+  sparkline(document.getElementById("cv-spark"),ser?ser.map(p=>({v:p.netBps})):[],css("--green"));
   document.getElementById("poll").textContent="poll "+Math.round(status.pollIntervalMs/1000)+"s";
   document.getElementById("updated").textContent="updated "+new Date().toLocaleTimeString();
-}catch(e){ document.getElementById("live").textContent="signal lost"; } }
+}catch(e){
+  if(id!==request)return;
+  live.textContent="signal lost"; live.classList.add("idle");
+  lastBoard=[]; redrawAll(); renderRoutes([]);
+  sparkline(document.getElementById("cv-spark"),[],css("--green"));
+} }
 
 document.getElementById("seg-size").addEventListener("click",(e)=>{const b=e.target.closest("button");if(!b)return;for(const x of b.parentElement.children)x.classList.remove("on");b.classList.add("on");state.size=Number(b.dataset.v);refresh();});
 window.addEventListener("resize",()=>{redrawAll();drawNet();});

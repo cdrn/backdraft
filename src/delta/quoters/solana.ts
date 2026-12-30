@@ -2,6 +2,8 @@ import { JUPITER_QUOTE_URL, SOLANA_TOKENS } from "../config.js";
 import type { Quote, Quoter } from "../types.js";
 
 interface JupiterQuoteResponse {
+  inputMint: string;
+  outputMint: string;
   inAmount: string;
   outAmount: string;
   priceImpactPct: string;
@@ -34,8 +36,10 @@ export class JupiterQuoter implements Quoter {
       throw new Error(`jupiter ${res.status}: ${await res.text()}`);
     }
     const data = (await res.json()) as JupiterQuoteResponse;
+    if (data.inAmount !== amount.toString() ||
+        data.inputMint !== inTok.mint || data.outputMint !== outTok.mint) return null;
     const amountOut = Number(data.outAmount) / 10 ** outTok.decimals;
-    if (amountOut === 0) return null;
+    if (!Number.isFinite(amountOut) || amountOut <= 0) return null;
     const price = amountOut / amountUsd;
     return {
       ts: Date.now(),

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { clipCost } from "../costs.js";
 import type { Book, DexQuote } from "../types.js";
-import { bestPerRoute, computeCells, staleChains } from "./spreads.js";
+import { bestPerRoute, computeCells, signalCells, staleChains } from "./spreads.js";
 
 const PAIRS = [{ pair: "ETH", cex: { coinbase: "ETH-USDC", okx: "ETH-USDC" } }];
 const SIZE = 10_000;
@@ -151,6 +151,62 @@ test("→perp basis: gross is the spot discount to mark, both legs round-tripped
   assert.equal(d.costBps, d.feeBps + d.gasBps + d.rebalBps);
   // a perp is never the buy leg
   assert.ok(!cells.some((x) => x.buy === "hl-perp"));
+});
+
+test("invalid books do not seed cells or suppress a healthy second market", () => {
+  const good = book(1999, 2001, "okx");
+  const malformed: Book[] = [
+    book(2002, 2001), book(2001, 2001), book(0, 2001),
+    { ...book(1999, 2001), bids: [[1999, 1], [1998, -2]] },
+    { ...book(1999, 2001), asks: [[2001, 1], [1990, 20]] },
+    { ...book(1999, 2001), ts: -60_000 },
+    { ...book(1999, 2001), ts: 60_000 },
+  ];
+  for (const bad of malformed) {
+    const cells = computeCells([bad, good], quotes(2000, SIZE / 2000), PAIRS, [SIZE], 1);
+    assert.deepEqual(cells.map((c) => c.route).sort(), ["ETH base/uni→okx", "ETH okx→base/uni"]);
+  }
+});
+
+test("replay does not join opposite ends of a bucket or backfill missing sizes from an older batch", () => {
+  const b = { ...book(1999, 2001), ts: 6_000 };
+  const late = quotes(2000, SIZE / 2000).map((q) => ({ ...q, ts: 14_000 }));
+  const opposite = { ...b, ts: 14_000, venue: "okx" };
+  assert.deepEqual(computeCells([b], late, PAIRS, [SIZE], 10_000), []);
+  assert.deepEqual(computeCells([b, opposite], [], PAIRS, [SIZE], 10_000), []);
+  const newer = { ...late[0], ts: 14_100 };
+  const cells = computeCells([opposite], [...late, newer], PAIRS, [SIZE], 10_000);
+  assert.deepEqual(cells.map((c) => c.kind), ["dex→cex"]);
+});
+
+test("a missing sell cannot be manufactured from another size, including adjacent clips", () => {
+  const qs = quotes(2010, SIZE / 2000);
+  const sizes = [SIZE, SIZE + 10, SIZE * 5];
+  const cells = computeCells([book(1999, 2001)], qs, PAIRS, sizes, 1, ["cex→dex"]);
+  assert.deepEqual(cells.map((c) => c.size), [SIZE]);
+  const other = quotes(2000, SIZE / 2000, "base/aero");
+  const smallSell = { ...qs[1], amountIn: 1, amountOut: 2010 };
+  assert.deepEqual(computeCells([], [other[0], smallSell], PAIRS, [SIZE], 1, ["dex→dex"]), []);
+  const farBuy = { ...other[0], amountOut: 5.2 };
+  assert.deepEqual(computeCells([book(1999, 2001)], [farBuy, qs[1]], PAIRS, [SIZE], 1, ["dex→dex"]), []);
+});
+
+test("wrapper and perp research stays on the board but out of profitable signals, not same-asset BTC routes", () => {
+  const btc = [{ ...PAIRS[0], pair: "BTC" }];
+  const qs = [...quotes(2000, 5), ...quotes(2010, 5, "base/aero")].map((q) => ({ ...q, pair: "BTC" }));
+  const marks = [{ ts: 1, venue: "hl-perp", pair: "BTC", mark: 2040, oracle: 2040, fundingHourly: 0 }];
+  const cells = computeCells([book(1999, 2001), book(2010, 2011, "okx")], qs, btc, [SIZE], 1, undefined, marks);
+  for (const kind of ["dex→perp", "cex→perp", "dex→cex", "cex→dex"]) {
+    assert.ok(cells.some((c) => c.kind === kind && !c.flag), `kept ${kind} for research`);
+  }
+  const flagged = { ...cells.find((c) => c.kind === "dex→dex")!, flag: 1 };
+  const { eligible, events } = signalCells([...cells, flagged]);
+  assert.deepEqual([...new Set(eligible.map((c) => c.kind))].sort(), ["cex→cex", "dex→dex"]);
+  assert.ok(!eligible.includes(flagged));
+  assert.deepEqual(events.filter((c) => !c.flag), eligible);
+  assert.ok(events.includes(flagged));
+  const spot = computeCells([book(2009, 2011)], quotes(2000, SIZE / 2010), PAIRS, [SIZE], 1);
+  assert.deepEqual(signalCells(spot).eligible.map((c) => c.kind).sort(), ["cex→dex", "dex→cex"]);
 });
 
 test("staleChains flags only chains past the lag bound", () => {

@@ -1,3 +1,5 @@
+import { PAIRS } from "./config.js";
+
 // Route cost model for one full round-trip rebalance: the quote token moves
 // from->to, the base token returns to->from (the two transfers run in
 // parallel, so time is the max of the two legs, not the sum).
@@ -19,17 +21,19 @@ const USDC_GAS_USD: Record<string, number> = {
   solana: 0.1,
 };
 
+const OFT_CHAINS = ["ethereum", "arbitrum", "base"];
+
 // Per-token rails:
 // - USDC: CCTP v2 fast transfer — ~1 bps fee, settles in minutes.
 // - USDT: USDT0 (LayerZero OFT burn-and-mint) on Ethereum<->Arbitrum;
 //   everywhere else assume CEX rebalance (deposit, transfer, withdraw).
-// - USDe: LayerZero OFT burn-and-mint on every chain we track it.
+// - USDe: model the OFT rail between Ethereum, Arbitrum and Base only.
 // - Everything else: CEX rebalance.
 function corridor(token: string, from: string, to: string): Corridor {
-  if (token === "USDC") {
+  if (token === "USDC" && Object.hasOwn(USDC_GAS_USD, from) && Object.hasOwn(USDC_GAS_USD, to)) {
     return {
       feeBps: 1,
-      fixedUsd: USDC_GAS_USD[from] ?? 1,
+      fixedUsd: USDC_GAS_USD[from],
       minutes: 2,
       via: "cctp-fast",
     };
@@ -44,9 +48,8 @@ function corridor(token: string, from: string, to: string): Corridor {
         via: "usdt0",
       };
     }
-    return { feeBps: 1, fixedUsd: 3, minutes: 30, via: "cex" };
   }
-  if (token === "USDe") {
+  if (token === "USDe" && OFT_CHAINS.includes(from) && OFT_CHAINS.includes(to)) {
     return {
       feeBps: 0,
       fixedUsd: from === "ethereum" ? 5 : 1,
@@ -58,6 +61,7 @@ function corridor(token: string, from: string, to: string): Corridor {
 }
 
 export interface RouteCost {
+  indicative: boolean; // at least one leg has no modelled transfer rail
   feeBps: number;
   fixedUsd: number;
   minutes: number;
@@ -79,7 +83,19 @@ export function routeCost(
     fixedUsd: quoteLeg.fixedUsd + baseLeg.fixedUsd,
     minutes: Math.max(quoteLeg.minutes, baseLeg.minutes),
     via: `${quoteLeg.via}+${baseLeg.via}`,
+    indicative: quoteLeg.via === "cex" || baseLeg.via === "cex",
   };
+}
+
+// Historical episodes and pending positions predate the rail check.
+export function supportedRoute(route: string): RouteCost | null {
+  const [pair, chains] = route.split(" ");
+  const tokens = PAIRS.find((p) => `${p.base}/${p.quote}` === pair);
+  if (!tokens || !chains) return null;
+  const [from, to] = chains.split("→");
+  if (!from || !to || from === to) return null;
+  const rc = routeCost(tokens.base, tokens.quote, from, to);
+  return rc.indicative ? null : rc;
 }
 
 export function costBps(rc: RouteCost, sizeUsd: number): number {

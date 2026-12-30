@@ -19,10 +19,11 @@ import {
   ROUTE_KINDS,
   SIZES_USD,
 } from "./config.js";
+import { BookHistory } from "./derive/book.js";
 import { EpisodeDetector } from "./derive/episodes.js";
 import { EventDetector } from "./derive/events.js";
 import { PaperLedger } from "./derive/paper.js";
-import { computeCells, staleChains } from "./derive/spreads.js";
+import { computeCells, signalCells, staleChains } from "./derive/spreads.js";
 import { Store } from "./store.js";
 
 const store = new Store(DB_PATH);
@@ -39,6 +40,7 @@ const events = new EventDetector(store, { bps: EVENT_BPS, holdMs: EVENT_HOLD_MS,
 const paper = new PaperLedger(store, EPISODE_OPEN_BPS, LATENCY_MS, POLL_INTERVAL_MS * 3);
 
 // One tick at a time (the raw tables are far bigger than the box's RAM).
+const bookHistory = new BookHistory();
 const buckets = store.tickBuckets(POLL_INTERVAL_MS);
 if (buckets.length) store.clearEventsSince(buckets[0] * POLL_INTERVAL_MS - POLL_INTERVAL_MS / 2);
 let n = 0;
@@ -47,12 +49,13 @@ for (const b of buckets) {
   const t = store.rawBetween(ts - POLL_INTERVAL_MS / 2, ts + POLL_INTERVAL_MS / 2);
   const stale = staleChains(t.chainTicks, MAX_BLOCK_LAG_MS);
   const live = stale.size ? t.quotes.filter((q) => !stale.has(q.chain)) : t.quotes;
-  const cells = computeCells(t.books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, t.marks);
+  const books = t.books.filter((book) => bookHistory.accept(book, ts));
+  const cells = computeCells(books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, t.marks);
   store.insertCells(cells);
-  events.update(cells, ts);
-  const clean = cells.filter((c) => !c.flag);
-  detector.update(clean, ts);
-  paper.update(clean, ts);
+  const signals = signalCells(cells);
+  events.update(signals.events, ts);
+  detector.update(signals.eligible, ts);
+  paper.update(signals.eligible, ts);
   n++;
   if (n % 1000 === 0) console.log(`  ${n}/${buckets.length} ticks`);
 }

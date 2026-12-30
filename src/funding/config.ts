@@ -90,7 +90,7 @@ export const ASSUMED_HOLD_DAYS = Number(process.env.FUNDING_HOLD_DAYS ?? 3);
 // Paper ledger notional PER LEG (USD). A position is this much short on one
 // venue and this much long on the other — delta-neutral, 2x capital tied up.
 export const FUNDING_PAPER_NOTIONAL = Number(
-  process.env.FUNDING_PAPER_NOTIONAL ?? 10_000,
+  process.env.FUNDING_PAPER_NOTIONAL ?? 4_500,
 );
 
 // Anti-whipsaw controls. Funding (esp. dYdX's predicted rate) is noisy

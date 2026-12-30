@@ -19,8 +19,8 @@ import { computeBoard } from "./derive/spreads.js";
 import { Store } from "./store.js";
 
 const store = new Store(DB_PATH);
-store.clearEpisodes();
-store.clearPaperEntries();
+const archive = store.archiveForBackfill();
+console.log(`Previous results retained in episodes_${archive} and paper_entries_${archive}.`);
 const detector = new EpisodeDetector(
   store,
   EPISODE_OPEN_BPS,
@@ -39,13 +39,12 @@ for (const r of rows) {
 }
 
 let ticks = 0;
-for (const [bucket, quotes] of [...buckets.entries()].sort(
-  (a, b) => a[0] - b[0],
-)) {
-  const board = computeBoard(quotes, CHAIN_NAMES, SIZES_USD);
-  const tickTs = bucket * POLL_INTERVAL_MS;
+for (const quotes of buckets.values()) {
+  // Input is chronological. A rounded bucket can predate its own quotes.
+  const tickTs = quotes[quotes.length - 1].ts;
+  const board = computeBoard(quotes, CHAIN_NAMES, SIZES_USD, tickTs);
   detector.update(board, tickTs);
-  paper.update(board, tickTs);
+  paper.update(board, tickTs, quotes);
   ticks++;
 }
 

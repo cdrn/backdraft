@@ -1,4 +1,3 @@
-import { bestPerRoute } from "./spreads.js";
 import type { Store } from "../store.js";
 import type { Cell } from "../types.js";
 
@@ -11,8 +10,16 @@ import type { Cell } from "../types.js";
 // A route that has no cell by T + LATENCY_MS + grace settles as UNFILLABLE
 // (realized null) rather than as a fake number.
 //
-// One in-flight position per route: a standing basis is one dislocation, not
-// a new one every tick.
+// A standing spread is one opportunity, even after settling or restarting.
+// Only an observed drop below the threshold re-arms the route.
+
+const BANKROLL_USD = 10_000;
+
+function reserveUsd(c: Cell): number {
+  // Atomic swaps reuse their output. Inventory trades must pre-fund both
+  // the buy and the equivalent assets to deliver on the sell venue.
+  return c.kind === "dex→dex" ? c.size : 2 * c.size;
+}
 
 export interface PaperEntry {
   id: number;
@@ -21,6 +28,7 @@ export interface PaperEntry {
   size: number;
   expectedNetBps: number;
   expectedUsd: number;
+  reservedUsd: number;
   settledTs: number | null;
   realizedNetBps: number | null;
   realizedUsd: number | null;
@@ -47,44 +55,58 @@ export class PaperLedger {
   ) {}
 
   update(cells: Cell[], ts: number): void {
-    const best = bestPerRoute(cells);
-    const occupied = new Set<string>();
-
-    for (const e of this.store.pendingPaperEntries()) {
-      const elapsed = ts - e.openedTs;
-      if (elapsed < this.latencyMs) {
-        occupied.add(e.route);
-        continue;
-      }
-      const cell = cells.find((c) => c.route === e.route && c.size === e.size);
-      if (!cell) {
-        if (elapsed < this.latencyMs + this.graceMs) {
+    this.store.paperTick(() => {
+      let available = BANKROLL_USD;
+      const occupied = new Set<string>();
+      const deadline = this.latencyMs + this.graceMs;
+      for (const e of this.store.pendingPaperEntries()) {
+        const elapsed = ts - e.openedTs;
+        const fill = elapsed >= this.latencyMs && elapsed <= deadline
+          ? cells.find((c) => c.ts === ts && !c.flag && c.route === e.route && c.size === e.size)
+          : undefined;
+        if (fill || elapsed >= deadline) {
+          this.store.settlePaperEntry(e.id, ts, fill?.netBps ?? null, fill?.netUsd ?? null);
+        } else {
           occupied.add(e.route);
+          available -= e.reservedUsd;
+        }
+      }
+
+      const latched = this.store.paperAbove();
+      const above = new Map<string, boolean>();
+      const candidates: Cell[] = [];
+      for (const c of cells) {
+        if (c.ts !== ts || c.flag || reserveUsd(c) > BANKROLL_USD) continue;
+        if (c.netBps < this.entryThresholdBps) {
+          if (!above.has(c.route)) above.set(c.route, false);
           continue;
         }
-        this.store.settlePaperEntry(e.id, ts, null, null);
-        continue;
+        above.set(c.route, true);
+        if (!latched.has(c.route) && !occupied.has(c.route)) candidates.push(c);
       }
-      this.store.settlePaperEntry(e.id, ts, cell.netBps, cell.netUsd);
-    }
+      // Missing quotes do not establish a crossing. A crossing we cannot
+      // fund is missed, not a standing order to enter on a later tick.
+      for (const [route, high] of above) {
+        if (high !== latched.has(route)) this.store.setPaperAbove(route, high);
+      }
 
-    // open: best-dollar cell per route above threshold, if route is free
-    const open = new Map<string, Cell>();
-    for (const c of cells) {
-      if (c.netBps < this.entryThresholdBps || occupied.has(c.route)) continue;
-      const b = best.get(c.route);
-      if (!b || b.netBps < this.entryThresholdBps) continue;
-      const prev = open.get(c.route);
-      if (!prev || c.netUsd > prev.netUsd) open.set(c.route, c);
-    }
-    for (const [route, c] of open) {
-      this.store.openPaperEntry({
-        openedTs: ts,
-        route,
-        size: c.size,
-        expectedNetBps: c.netBps,
-        expectedUsd: c.netUsd,
-      });
-    }
+      // Prefer the highest dollar edge across routes. Keep smaller clips
+      // in contention when a larger one won't fit the remaining bankroll.
+      candidates.sort((a, b) => b.netUsd - a.netUsd || a.size - b.size || a.route.localeCompare(b.route));
+      for (const c of candidates) {
+        const reservedUsd = reserveUsd(c);
+        if (reservedUsd > available || occupied.has(c.route)) continue;
+        this.store.openPaperEntry({
+          openedTs: ts,
+          route: c.route,
+          size: c.size,
+          expectedNetBps: c.netBps,
+          expectedUsd: c.netUsd,
+          reservedUsd,
+        });
+        occupied.add(c.route);
+        available -= reservedUsd;
+      }
+    });
   }
 }
