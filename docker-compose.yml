@@ -1,3 +1,9 @@
+x-log-rotation: &log-rotation
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # Delta (:4747), funding (:4748), spread (:4750), cycle (:4751)
   # in one process. Each keeps its own SQLite DB under /app/data. No paid
@@ -6,6 +12,7 @@ services:
     image: ghcr.io/cdrn/backdraft:latest
     container_name: seismograph
     restart: unless-stopped
+    logging: *log-rotation
     env_file: .env
     environment:
       - DELTA_DB_PATH=/app/data/delta.db
@@ -24,11 +31,12 @@ services:
     image: containrrr/watchtower
     container_name: watchtower
     restart: unless-stopped
+    logging: *log-rotation
     environment:
       - DOCKER_API_VERSION=1.44
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    command: --interval 60 seismograph
+    command: --interval 60 --cleanup seismograph
 
 volumes:
   seismograph-data:

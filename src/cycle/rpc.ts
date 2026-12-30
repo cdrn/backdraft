@@ -24,10 +24,11 @@ export function market(config: ChainConfig) {
   const assets = [...tokens.keys()].filter(t => t !== 'USDC');
   const dexes = ALL_DEXES.filter(d => d.chain === config.name);
   const pools = dexes.flatMap(dex => dex.tiers.map(tier => ({ dex, tier, id: `${dex.id}:${tier}` })));
-  // Keep the cycle fan-out off Spread's rate-limited Arbitrum endpoint.
+  // Keep cycle fan-out off Spread's endpoints. These can have independent
+  // quotas and must serve recent historical eth_call requests.
   const rpc = config.name === 'arbitrum'
-    ? process.env.CYCLE_ARB_RPC_URL ?? 'https://arbitrum-one-rpc.publicnode.com'
-    : process.env.CYCLE_BASE_RPC_URL ?? config.rpcUrl;
+    ? process.env.CYCLE_ARB_RPC_URL ?? 'https://arbitrum.drpc.org'
+    : process.env.CYCLE_BASE_RPC_URL ?? 'https://base-rpc.publicnode.com';
   const client = createPublicClient({ chain: config.chain, cacheTime: 0, transport: http(rpc, { timeout: 6000, retryCount: 0 }) });
   const address = config.chain.contracts!.multicall3!.address;
   // Cache only *reverted pool probes*, never a price. A transport failure
@@ -60,7 +61,9 @@ export function market(config: ChainConfig) {
       });
       // Bound provider concurrency even on cold discovery. All quoter ABIs
       // return amountOut as their first uint256, including V4 and Slipstream.
-      const chunk = config.name === 'arbitrum' ? 8 : 12;
+      // Large batches amortize the public RPC request quota. Split only
+      // when a particular set of pools hits the provider's gas ceiling.
+      const chunk = 48;
       const batch = async (start: number, end: number): Promise<void> => {
         const part = jobs.slice(start, end);
         let rows;
@@ -88,11 +91,12 @@ export function market(config: ChainConfig) {
           if (out > 0n) results[index].push({ pool, out });
         }
       };
-      for (let i = 0; i < jobs.length; i += 3 * chunk) {
+      for (let i = 0; i < jobs.length; i += 2 * chunk) {
         checkBlock(block, head.hash, Date.now());
-        const tasks = [];
-        for (let j = i; j < Math.min(i + 3 * chunk, jobs.length); j += chunk) tasks.push(batch(j, Math.min(j + chunk, jobs.length)));
-        await Promise.all(tasks);
+        await Promise.all([
+          batch(i, Math.min(i + chunk, jobs.length)),
+          i + chunk < jobs.length ? batch(i + chunk, Math.min(i + 2 * chunk, jobs.length)) : undefined,
+        ]);
       }
       for (const row of results) row.sort((a, b) => a.out === b.out ? a.pool.localeCompare(b.pool) : a.out > b.out ? -1 : 1);
       return results;

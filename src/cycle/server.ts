@@ -13,7 +13,8 @@ export function startCycle() {
   const markets = CHAINS.map(c => ({
     chain: c.name, ...market(c),
     costs: { bufferBps, gasPerSwap: c.gasUsdPerSwap, tipBps: ATOMIC_TIP_BPS },
-    health: { block: 0, lastOk: 0, error: '' },
+    health: { block: 0, lastOk: 0, error: '', retryAt: 0 },
+    cursor: 0,
   }));
   if (!Number.isFinite(interval) || interval < 2000 || !Number.isFinite(minNet) || minNet <= 0 ||
       markets.some(m => Object.values(m.costs).some(v => !Number.isFinite(v) || v < 0))) {
@@ -21,14 +22,15 @@ export function startCycle() {
   }
   const store = new Store(process.env.CYCLE_DB_PATH ?? 'cycle.db');
   const html = readFileSync('public/cycle/index.html');
-  let cursor = 0;
   const tick = async () => {
     const start = Date.now();
-    const size = sizes[cursor++ % sizes.length];
     try {
       const pending = store.pending();
       const scans: Scan[] = [];
-      await Promise.all(markets.map(async ({ chain, costs, assets, atHead, health }) => {
+      await Promise.all(markets.map(async market => {
+        const { chain, costs, assets, atHead, health } = market;
+        if (start < health.retryAt) return;
+        const size = sizes[market.cursor++ % sizes.length];
         try {
           const { block, result } = await atHead(async (quote, head) => {
             if (head.number <= health.block) throw new Error('Non-advancing chain');
@@ -40,11 +42,17 @@ export function startCycle() {
           health.block = block.number;
           health.lastOk = Date.now();
           health.error = '';
+          health.retryAt = 0;
           scans.push({ chain, size, block, ...result });
           console.log(`[cycle] ${chain} #${block.number} $${size} ${result.routes.length} routes; top net $${result.routes[0].net.toFixed(3)}`);
         } catch (e) {
           // viem errors can include an entire RPC URL and encoded calldata.
-          health.error = e instanceof Error ? (e.name === 'Error' ? e.message.split('\n')[0].slice(0, 100) : e.name) : 'RPC error';
+          if (e instanceof Error && /rate limit|too many requests|status: 429|exceeds defined limit/i.test(e.message)) {
+            health.retryAt = Date.now() + 60_000;
+            health.error = 'RPC rate limit · cooling down';
+          } else {
+            health.error = e instanceof Error ? (e.name === 'Error' ? e.message.split('\n')[0].slice(0, 100) : e.name) : 'RPC error';
+          }
           console.warn(`[cycle] ${chain}: ${health.error}`);
         }
       }));
