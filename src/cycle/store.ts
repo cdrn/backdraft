@@ -10,13 +10,11 @@ export interface Scan {
   landed: Route | null;
 }
 interface Pending { id: number; chain: string; block: number; size: number; ts: number; route: Route; threshold: number }
-const DAY = 86_400_000;
 
 // Record all qualifying quotes, but follow only the single highest net
 // across both chains. Observations are alternatives, not additive P&L.
 export class Store {
   private db: Database.Database;
-  private lastPrune = 0;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -79,11 +77,6 @@ export class Store {
           .run(Math.floor(ts / 3600000), chain, size, two, three, hits, flagged);
       }
       if (winner) db.prepare("UPDATE signals SET status='pending' WHERE id=?").run(winner);
-      if (ts - this.lastPrune >= 3600000) {
-        db.prepare('DELETE FROM totals WHERE hour < ?').run(Math.floor((ts - 90 * DAY) / 3600000));
-        db.prepare('DELETE FROM signals WHERE ts < ? OR id <= (SELECT max(id)-50000 FROM signals)').run(ts - 30 * DAY);
-        this.lastPrune = ts;
-      }
     })();
   }
 

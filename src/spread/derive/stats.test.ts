@@ -30,11 +30,12 @@ test("routeStats reads the hourly rollups and matches the sorted-array quantiles
   assert.equal(s.kind, "dex→dex");
 });
 
-test("rollups rebuilt from cells match the incrementally maintained ones", () => {
+test("hourly stats retain fractional negative buckets after the raw cells expire", () => {
   const store = new Store(":memory:");
   const now = Date.now();
   for (let i = 0; i < 50; i++) store.insertTick([], [], [cell(now - i * 10_000, "ETH base/pcs→base/uni", (i % 7) - 3.3)]);
-  const a = JSON.stringify(routeStats(store, 1, 5000));
-  store.rebuildRollups();
-  assert.equal(JSON.stringify(routeStats(store, 1, 5000)), a);
+  const [before] = routeStats(store, 1, 5000);
+  assert.equal(before.p50Bps, -0.5);
+  assert.equal(store.prune(now + 6 * 86_400_000), 50);
+  assert.deepEqual(routeStats(store, 1, 5000), [{ ...before, currentNetBps: null }]);
 });

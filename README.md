@@ -19,7 +19,7 @@ The original contract-deployment scanner / MEV executor that this repo started a
 
 Each quote uses the previous leg's exact integer output. A path never reuses a pool. Calls are pinned to one RPC block per chain and the block hash is checked again before recording. This models sequential quotes, not a full transaction simulation. Pool fees and price impact are in the quotes. Gas uses `SPREAD_GAS_USD_BASE` / `SPREAD_GAS_USD_ARBITRUM` per leg; `SPREAD_ATOMIC_TIP_BPS` and `CYCLE_BUFFER_BPS` (2) are charged once per loop.
 
-The signal log records candidates netting at least `CYCLE_MIN_NET_USD` ($3). Gross above 3% is flagged. Only the best eligible candidate across both chains gets a paper recheck: **survived** means the identical pools still cleared the floor on a later block, **faded** means they did not, **unavailable** means no timely comparable quote. Other qualifying paths are **observed**, not added to a P&L. The board holds the latest scan by size; history is bounded to 90 days of hourly counts and 30 days / 50,000 signals.
+The signal log records candidates netting at least `CYCLE_MIN_NET_USD` ($3). Gross above 3% is flagged. Only the best eligible candidate across both chains gets a paper recheck: **survived** means the identical pools still cleared the floor on a later block, **faded** means they did not, **unavailable** means no timely comparable quote. Other qualifying paths are **observed**, not added to a P&L. The board holds the latest scan by size and displays seven days of counts and the latest 50 signals. Neither display limit deletes history.
 
 ## Paper safeguards
 
@@ -52,7 +52,7 @@ Pairs: ETH, BTC (cbBTC / WBTC) on both chains; AERO, VIRTUAL, DEGEN on Base; ARB
 
 Pools are discovered at startup and hourly: every (DEX, pair, fee tier) is probed at the smallest and largest clip and only the best tier at each end is quoted per tick, so a tick is ~250 quotes in ~10 chunked `eth_call`s per chain, well inside what the public RPCs tolerate.
 
-Then three derived views, all rebuildable from the raw books and quotes with `npm run spread:backfill`:
+Replay the retained raw window into a **new** database with `npm run spread:backfill -- NEW_OUTPUT_DB`. Older hourly statistics and paper records are not reconstructible from that window.
 
 - **Board / route stats** — share of ticks a route is net-positive, p50 / p90 / max, current value.
 - **Episodes** — a route "opens" above `SPREAD_EPISODE_OPEN_BPS` and closes with hysteresis; duration tells you whether the window is yours (seconds → bots; minutes → you).

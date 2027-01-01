@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
+import { HOUR_MS, hourlyRetention } from "../hourly.js";
 import { MAX_QUOTE_AGE_MS } from "./config.js";
-import type { LatestQuote } from "./derive/spreads.js";
+import type { BoardCell, LatestQuote } from "./derive/spreads.js";
 import type { Episode } from "./derive/episodes.js";
 import type { PaperEntry, PaperStats } from "./derive/paper.js";
 import type { Quote } from "./types.js";
@@ -8,6 +9,8 @@ import type { Quote } from "./types.js";
 export class Store {
   private db: Database.Database;
   private insertStmt: Database.Statement;
+  private opportunity: Database.Statement;
+  readonly prune: (now: number) => number;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -31,8 +34,35 @@ export class Store {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         previous_id INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS opportunity_hour (
+        hour INTEGER NOT NULL, route TEXT NOT NULL, size REAL NOT NULL,
+        peak_ts INTEGER NOT NULL, buy_price REAL NOT NULL, sell_price REAL NOT NULL,
+        gross_bps REAL NOT NULL, cost_bps REAL NOT NULL, net_bps REAL NOT NULL,
+        net_usd REAL NOT NULL, via TEXT NOT NULL, minutes REAL NOT NULL,
+        PRIMARY KEY (hour, route, size)
+      ) WITHOUT ROWID;
     `);
     this.ensureDerivedTables();
+    const expire = hourlyRetention(this.db, "quotes", "quote_hour", {
+      chain: "TEXT", venue: "TEXT", token_in: "TEXT", token_out: "TEXT", amount_in: "REAL",
+    }, ["price", "bps"]);
+    // INTEGER PRIMARY KEY ids can be reused when even the latest sweep expires.
+    const clamp = this.db.prepare(`
+      UPDATE latest_tick SET previous_id = MIN(previous_id, (SELECT COALESCE(MAX(id), 0) FROM quotes))
+    `);
+    this.prune = this.db.transaction((now: number) => {
+      const deleted = expire(now);
+      if (deleted) clamp.run();
+      return deleted;
+    }).immediate;
+    this.opportunity = this.db.prepare(`
+      INSERT INTO opportunity_hour VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET
+        peak_ts = excluded.peak_ts, buy_price = excluded.buy_price, sell_price = excluded.sell_price,
+        gross_bps = excluded.gross_bps, cost_bps = excluded.cost_bps, net_bps = excluded.net_bps,
+        net_usd = excluded.net_usd, via = excluded.via, minutes = excluded.minutes
+      WHERE excluded.net_bps > net_bps
+    `);
     this.insertStmt = this.db.prepare(`
       INSERT INTO quotes (ts, chain, venue, token_in, token_out, amount_in, amount_out, price, bps)
       VALUES (@ts, @chain, @venue, @tokenIn, @tokenOut, @amountIn, @amountOut, @price, @bps)
@@ -92,7 +122,7 @@ export class Store {
     return suffix;
   }
 
-  insert(quotes: Quote[]): void {
+  insert(quotes: Quote[], board?: BoardCell[], now = Date.now()): void {
     const tx = this.db.transaction((rows: Quote[]) => {
       // Never carry a missing leg over from a previous poll, even when the
       // last successful poll was recent. An empty sweep also advances this.
@@ -101,6 +131,17 @@ export class Store {
         VALUES (1, (SELECT COALESCE(MAX(id), 0) FROM quotes))
       `).run();
       for (const row of rows) this.insertStmt.run(row);
+      // Save the best executable observation per size even below alert and
+      // paper thresholds. Backfills never rewrite this live evidence.
+      if (!board) return;
+      const hour = Math.floor(now / HOUR_MS);
+      for (const c of board) {
+        if (c.indicative || !(c.netBps > 0)) continue;
+        this.opportunity.run(
+          hour, `${c.pair} ${c.from}→${c.to}`, c.size, now, c.buyPrice, c.sellPrice,
+          c.grossBps, c.costBps, c.netBps, c.netUsd, c.via, c.minutes,
+        );
+      }
     });
     tx(quotes);
   }

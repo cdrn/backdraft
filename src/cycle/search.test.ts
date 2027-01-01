@@ -57,6 +57,16 @@ test('one bankroll: below floor ignored, outlier flagged, only best followed acr
   assert.equal(store.pending(), undefined);
   assert.equal(store.snapshot().signals.at(-1)?.status, 'survived');
 });
+test('a long gap preserves qualifying routes and hourly history beyond the dashboard window', () => {
+  const store = new Store(':memory:');
+  const old = ts - 100 * 86400000;
+  store.record([scan], old, 3, 30000);
+  store.record([], ts, 3, 30000);
+  const snapshot = store.snapshot();
+  assert.deepEqual(snapshot.signals.map(s => s.status), ['observed', 'unavailable']);
+  assert.deepEqual(snapshot.totals, []);
+  assert.equal(store['db'].prepare('SELECT hits FROM totals').pluck().get(), 2);
+});
 test('a stale, missing, same-block or faded quote never counts as surviving', () => {
   for (const [delay, number, landed, status] of [[40000,2,routes[0],'unavailable'],[10000,2,null,'unavailable'],[10000,1,routes[0],'unavailable'],[10000,2,routes[2],'faded']] as const) {
     const store = new Store(':memory:');

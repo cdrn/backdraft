@@ -1,5 +1,7 @@
+import { guardStorage } from "../storage.js";
 import { DeltaAlert } from "./alerts.js";
 import {
+  DB_PATH,
   EPISODE_CLOSE_BPS,
   EPISODE_OPEN_BPS,
   EVM_CHAINS,
@@ -57,6 +59,7 @@ async function collectChain(quoter: Quoter): Promise<Quote[]> {
 }
 
 export function startCollector(store: Store): void {
+  const canCollect = guardStorage(DB_PATH, now => store.prune(now));
   const quoters: Quoter[] = [
     ...EVM_CHAINS.map((c) => new KyberQuoter(c)),
     new JupiterQuoter(),
@@ -81,6 +84,7 @@ export function startCollector(store: Store): void {
   let startedAt = 0;
   const STALL_MS = POLL_INTERVAL_MS * 3; // self-heal a wedged tick
   const tick = async () => {
+    if (!canCollect()) return;
     if (running) {
       if (Date.now() - startedAt < STALL_MS) return; // skip if previous tick still in flight
       console.warn(`[delta] tick stalled ${Math.round((Date.now() - startedAt) / 1000)}s — forcing reset`);
@@ -92,9 +96,10 @@ export function startCollector(store: Store): void {
       const results = await Promise.all(quoters.map(collectChain));
       if (tickStart !== startedAt) return; // superseded by the stall reset
       const quotes = results.flat();
-      store.insert(quotes);
       const now = Date.now();
       const board = computeBoard(quotes, chains, SIZES_USD, now);
+      if (!canCollect()) return;
+      store.insert(quotes, board, now);
       detector.update(board, now);
       paper.update(board, now, quotes);
       const summary = quotes

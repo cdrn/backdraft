@@ -4,6 +4,7 @@ import { ATOMIC_TIP_BPS, CHAINS } from '../spread/config.js';
 import { market } from './rpc.js';
 import { search, reprice, sizes } from './search.js';
 import { Store, type Scan } from './store.js';
+import { guardStorage } from '../storage.js';
 
 export function startCycle() {
   const port = Number(process.env.CYCLE_PORT ?? 4751);
@@ -20,11 +21,14 @@ export function startCycle() {
       markets.some(m => Object.values(m.costs).some(v => !Number.isFinite(v) || v < 0))) {
     throw new Error('Invalid cycle timing, minimum net or costs');
   }
-  const store = new Store(process.env.CYCLE_DB_PATH ?? 'cycle.db');
+  const path = process.env.CYCLE_DB_PATH ?? 'cycle.db';
+  const store = new Store(path);
+  const canCollect = guardStorage(path);
   const html = readFileSync('public/cycle/index.html');
   const tick = async () => {
     const start = Date.now();
     try {
+      if (!canCollect()) return;
       const pending = store.pending();
       const scans: Scan[] = [];
       await Promise.all(markets.map(async market => {
@@ -56,7 +60,7 @@ export function startCycle() {
           console.warn(`[cycle] ${chain}: ${health.error}`);
         }
       }));
-      store.record(scans, Date.now(), minNet, interval * 3);
+      if (canCollect()) store.record(scans, Date.now(), minNet, interval * 3);
     } catch (e) {
       console.error('[cycle] storage error', e instanceof Error ? e.message : e);
     } finally {

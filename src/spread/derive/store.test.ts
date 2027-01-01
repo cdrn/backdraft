@@ -30,8 +30,6 @@ test("flagged cells are stored and queryable, but kept out of rollups, stats and
   assert.equal(f[0].grossBps, 1120);
   const agg = store.routeAgg(now - 3_600_000, 5000);
   assert.deepEqual(agg.map((a) => a.route), ["ETH base/uni→okx"]);
-  store.rebuildRollups();
-  assert.deepEqual(store.routeAgg(now - 3_600_000, 5000).map((a) => a.route), ["ETH base/uni→okx"]);
   assert.deepEqual(Object.keys(store.routeSeries(60, 5000)), ["ETH base/uni→okx"]);
   const board = store.latestCells();
   assert.equal(board.find((c) => c.route === "ETH base/aero→okx")!.flag, 1);
@@ -63,7 +61,6 @@ test("collector stalls and historical replay cannot publish stale prices", () =>
   assert.deepEqual(store.latestMarks(), []);
   assert.deepEqual(store.latestCells(), []);
   assert.equal(store.routeAgg(ts, 5000)[0].currentNetBps, null);
-  store.clearCells();
   store.insertCells([cell(Date.now(), "A", 20)]);
   assert.deepEqual(store.latestCells(), []);
   assert.equal(store.routeAgg(ts, 5000)[0].currentNetBps, null);
@@ -72,9 +69,8 @@ test("collector stalls and historical replay cannot publish stale prices", () =>
 test("flagged queries use the partial index", () => {
   const store = new Store(":memory:");
   // reach in for the plan: it must be a SEARCH on idx_cells_flag_ts, never a SCAN
-  const db = (store as unknown as { db: { prepare(s: string): { all(...a: unknown[]): { detail: string }[] } } }).db;
-  const plan = db
-    .prepare(`EXPLAIN QUERY PLAN SELECT ts FROM cells INDEXED BY idx_cells_flag_ts WHERE flag = 1 AND ts >= ? ORDER BY ts DESC LIMIT 5`)
+  const plan = store["db"]
+    .prepare<[number], { detail: string }>(`EXPLAIN QUERY PLAN SELECT ts FROM cells INDEXED BY idx_cells_flag_ts WHERE flag = 1 AND ts >= ? ORDER BY ts DESC LIMIT 5`)
     .all(0)
     .map((r) => r.detail)
     .join(" | ");
@@ -82,7 +78,7 @@ test("flagged queries use the partial index", () => {
   assert.doesNotMatch(plan, /SCAN cells\b(?! USING)/);
 });
 
-test("event + ticks round-trip, resume, and prune with the rollup retention", () => {
+test("event + ticks round-trip, resume and survive raw expiry", () => {
   const store = new Store(":memory:");
   const det = new EventDetector(store, { bps: 50, holdMs: 30_000, maxMs: 3_600_000 });
   const base = 1_000_000_000_000;
@@ -119,31 +115,68 @@ test("event + ticks round-trip, resume, and prune with the rollup retention", ()
   const seen: number[] = [];
   for (let t = store.nextEventTick(id, -Infinity); t; t = store.nextEventTick(id, t.ts)) seen.push(t.ts);
   assert.deepEqual(seen, [base - 20_000, base - 10_000, base, base + 10_000]);
-  // raw retention doesn't touch events; rollup retention does
-  store.prune(base + 3_600_000, 0);
-  assert.equal(store.eventById(id)!.nTicks, 4);
-  store.prune(base + 3_600_000, base + 3_600_000);
-  assert.equal(store.eventById(id), null);
-  assert.equal(store.recentEvents(10).length, 0);
+  store.prune(base + 400 * 86_400_000);
+  assert.deepEqual(store.eventById(id), ev);
+  assert.deepEqual(store.recentEvents(10), list);
 });
 
-test("backfill re-links a capture to the rebuilt event covering it", () => {
+test("backfill refuses to replace existing history", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spread-replay-"));
+  try {
+    const path = join(dir, "live.db");
+    const live = new Store(path);
+    live.insertCells([cell(1, "live", 5)]);
+    assert.throws(() => Store.createReplay(path), { code: "EEXIST" });
+    const replay = Store.createReplay(join(dir, "output.db"));
+    replay.insertCells([cell(1, "replayed", -1)]);
+    assert.deepEqual(live.cellsSince(0), [cell(1, "live", 5)]);
+    assert.deepEqual(replay.cellsSince(0), [cell(1, "replayed", -1)]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("only complete hours past five days expire; unflagged profits and history survive", () => {
   const store = new Store(":memory:");
-  const opts = { bps: 50, holdMs: 30_000, maxMs: 3_600_000 };
-  const base = 1_000_000_000_000;
-  const live = new EventDetector(store, opts);
-  const id = live.update([cell(base, "ETH base/uni→okx", 120)], base).captureId!;
-  store.insertEventTicks(id, [{ ts: base - 10_000, payload: "{}" }, { ts: base, payload: "{}" }]);
-  live.update([], base + 60_000);
-  store.clearEventsSince(base - 5_000);
-  const rebuilt = new EventDetector(store, opts);
-  rebuilt.update([cell(base, "ETH base/uni→okx", 120)], base);
-  rebuilt.update([], base + 60_000);
-  const link = store.relinkEventTicks();
-  assert.deepEqual(link, { relinked: 1, orphaned: [] });
-  const ev = store.recentEvents(1)[0];
-  assert.ok(ev.id > id, "AUTOINCREMENT: ids are never reused");
-  assert.equal(ev.nTicks, 2);
+  const db = store["db"];
+  const cutoff = Date.UTC(2000, 11, 5, 12);
+  const now = cutoff + 5 * 86_400_000 + 3_599_999;
+  for (const ts of [cutoff - 1, cutoff]) {
+    store.insertTick(
+      [{ ts, venue: "okx", symbol: "ETH", bids: [], asks: [] }],
+      [{ ts, chain: "base", dex: "base/uni", pair: "ETH", dir: "buy", amountIn: 100, amountOut: 1, feeTier: 500 }],
+      [cell(ts, "profit", 0.01), cell(ts, "flat", 0), cell(ts, "loss", -1), cell(ts, "flagged", 900, 1)],
+      [{ ts, chain: "base", blockNumber: 1, blockTs: ts, lagMs: 0 }],
+      [{ ts, venue: "hl-perp", pair: "ETH", mark: 1, oracle: 1, fundingHourly: 0 }],
+    );
+  }
+  const ep = store.openEpisode({ route: "profit", openedTs: cutoff - 1, lastTs: cutoff - 1, peakBps: 5, peakUsd: 2.5, peakSize: 5000 });
+  store.closeEpisode(ep.id, cutoff);
+  const history = store.routeAgg(0, 5000);
+  const evidence = db.prepare("SELECT * FROM cells WHERE ts < ? AND route = 'profit'").get(cutoff);
+  assert.equal(store.prune(now), 8);
+  assert.equal(store.prune(now), 0);
+  for (const rows of Object.values(store.rawBetween(0, now))) assert.deepEqual(rows.map((r) => r.ts), [cutoff]);
+  assert.deepEqual(store.cellsSince(0).map((c) => c.ts), [cutoff, cutoff, cutoff, cutoff]);
+  assert.deepEqual(db.prepare("SELECT * FROM cell_opportunities").all(), [evidence]);
+  assert.equal(store.prune(now + 1), 8);
+  assert.deepEqual(db.prepare("SELECT ts FROM cell_opportunities ORDER BY ts").pluck().all(), [cutoff - 1, cutoff]);
+  assert.deepEqual(store.routeAgg(0, 5000), history);
+  assert.deepEqual(store.recentEpisodes(1), [{ ...ep, closedTs: cutoff }]);
+});
+
+test("expiry resumes within a single timestamp and rolls back if archiving fails", () => {
+  const store = new Store(":memory:");
+  const db = store["db"];
+  const now = 6 * 86_400_000;
+  store.insertCells(Array<Cell>(10_001).fill(cell(1, "profit", 1)));
+  db.exec(`CREATE TRIGGER fail BEFORE INSERT ON cell_opportunities BEGIN SELECT RAISE(ABORT, 'archive unavailable'); END`);
+  assert.throws(() => store.prune(now), /archive unavailable/);
+  db.exec("DROP TRIGGER fail");
+  assert.equal(store.prune(now), 10_000);
+  assert.equal(store.prune(now), 1);
+  assert.equal(store.prune(now), 0);
+  assert.equal(db.prepare("SELECT count(DISTINCT id) FROM cell_opportunities").pluck().get(), 10_001);
 });
 
 test("migration adds the flag column without replaying or publishing old cells", () => {
@@ -219,7 +252,7 @@ test("uncapped paper history is retained but never settled, counted or replayed 
     assert.deepEqual(store.recentPaperEntries(10), []);
     assert.equal(store.paperStats().pending, 0);
     assert.equal(store.paperStats().settled, 0);
-    store.clearPaperEntries();
+    store.prune(6 * 86_400_000);
     const db = new Database(path, { readonly: true });
     assert.deepEqual(db.prepare("SELECT settled_ts FROM paper_entries ORDER BY id").pluck().all(), [null, 3]);
     db.close();

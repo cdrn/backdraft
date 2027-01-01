@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type Database from "better-sqlite3";
+import { HOUR_MS } from "../../hourly.js";
 import { MAX_QUOTE_AGE_MS, MAX_QUOTE_SKEW_MS } from "../config.js";
 import { Store } from "../store.js";
 import type { Quote } from "../types.js";
@@ -66,6 +67,56 @@ test("a crossed reference disqualifies larger sizes and a partial sweep cannot r
   store.insert([]);
   assert.deepEqual(store.latest(start + 1), []);
   assert.ok(store.quotesSince(start).some((q) => q.chain === "ethereum"));
+});
+
+test("expiry keeps the boundary hour, drains by timestamp, and allows reused latest ids", () => {
+  const store = new Store(":memory:");
+  const { db } = store as unknown as { db: Database.Database };
+  const cutoff = Math.floor(start / HOUR_MS) * HOUR_MS;
+  const now = cutoff + 720 * HOUR_MS + 1;
+  const quote = (ts: number, price: number) => ({
+    ...entry[0], ts, price, bps: (price - 1) * 10_000,
+  });
+  store.insert([
+    quote(cutoff - 1, 1), quote(cutoff - HOUR_MS - 1, 1),
+    quote(cutoff, 1), quote(cutoff - HOUR_MS, 1.5),
+  ]);
+  store.insert([]);
+  assert.equal(store.prune(now), 1);
+  assert.equal(store.prune(now), 2);
+  assert.equal(store.prune(now), 0);
+  assert.deepEqual(store.quotesSince(0).map(q => q.ts), [cutoff]);
+  assert.deepEqual(db.prepare(`
+    SELECT n, min_price, max_price, avg_price, avg_bps FROM quote_hour ORDER BY hour
+  `).all(), [
+    { n: 1, min_price: 1, max_price: 1, avg_price: 1, avg_bps: 0 },
+    { n: 2, min_price: 1, max_price: 1.5, avg_price: 1.25, avg_bps: 2500 },
+  ]);
+  assert.equal(store.prune(now + HOUR_MS), 1);
+  assert.deepEqual(store.latest(now + HOUR_MS), []);
+  store.insert([quote(now + HOUR_MS, 1)]);
+  assert.deepEqual(store.latest(now + HOUR_MS).map(q => q.ts), [now + HOUR_MS]);
+});
+
+test("only the peak executable positive quote per size survives alongside paper and episodes", () => {
+  const store = new Store(":memory:");
+  const { db } = store as unknown as { db: Database.Database };
+  const weaker = { ...opening, netBps: 1, netUsd: 1 };
+  store.insert(entry, [
+    weaker, { ...opening, indicative: true, size: 2000 },
+    { ...opening, size: 3000, netBps: 0 }, { ...opening, size: 4000, netBps: -1 },
+  ], start);
+  assert.deepEqual(db.prepare("SELECT net_bps FROM opportunity_hour").all(), [{ net_bps: 1 }]);
+  store.insert(entry, board, start + 1);
+  store.insert(entry, [weaker], start + 2);
+  new EpisodeDetector(store, 3, 1).update(board, start);
+  new PaperLedger(store, 3).update(board, start, entry);
+  assert.equal(store.prune(start + 721 * HOUR_MS), 3 * entry.length);
+  assert.deepEqual(db.prepare(`
+    SELECT peak_ts, net_bps, net_usd FROM opportunity_hour WHERE route = ? AND size = ?
+  `).all(route, opening.size), [{ peak_ts: start + 1, net_bps: opening.netBps, net_usd: opening.netUsd }]);
+  assert.equal(store.openEpisodes()[0].route, route);
+  assert.equal(store.pendingPaperEntries()[0].route, route);
 });
 
 test("explicit backfill retains the previous paper and episode history alongside the original quotes", () => {

@@ -1,7 +1,9 @@
+import { guardStorage } from "../storage.js";
 import { SpreadAlert } from "./alerts.js";
 import {
   CEX_VENUES,
   CHAINS,
+  DB_PATH,
   DEXES,
   EPISODE_CLOSE_BPS,
   EPISODE_OPEN_BPS,
@@ -15,8 +17,6 @@ import {
   PAIRS,
   PERP_VENUES,
   POLL_INTERVAL_MS,
-  RETENTION_DAYS,
-  ROLLUP_RETENTION_DAYS,
   ROUTE_KINDS,
   SIZES_USD,
 } from "./config.js";
@@ -56,7 +56,6 @@ export interface VenueHealth {
 }
 
 const REDISCOVER_MS = 60 * 60_000;
-const PRUNE_MS = 60 * 60_000;
 // store only the depth a clip can walk: twice the largest size, ≥20 levels
 const BOOK_USD_CAP = 2 * Math.max(...SIZES_USD);
 
@@ -78,9 +77,10 @@ export class Collector {
   readonly dexQuoteCounts = new Map<string, number>();
   private running = false;
   private startedAt = 0;
-  private prunedAt = 0;
+  private readonly canCollect: () => boolean;
 
   constructor(private store: Store) {
+    this.canCollect = guardStorage(DB_PATH, (now) => store.prune(now));
     this.detector = new EpisodeDetector(store, EPISODE_OPEN_BPS, EPISODE_CLOSE_BPS, {
       onOpen: (ep) => void this.alert.alertOpen(ep),
       onClose: (ep, ts) => {
@@ -179,13 +179,6 @@ export class Collector {
     });
   }
 
-  private maybePrune(): void {
-    if (Date.now() - this.prunedAt < PRUNE_MS) return;
-    this.prunedAt = Date.now();
-    const n = this.store.prune(Date.now() - RETENTION_DAYS * 86_400_000, Date.now() - ROLLUP_RETENTION_DAYS * 86_400_000);
-    if (n.books || n.quotes || n.cells) console.log(`[spread] pruned >${RETENTION_DAYS}d: ${n.books} books ${n.quotes} quotes ${n.cells} cells`);
-  }
-
   private async fetchQuotes(books: Book[]): Promise<DexQuote[]> {
     const reqs: QuoteRequest[] = [];
     for (const p of PAIRS) {
@@ -239,6 +232,7 @@ export class Collector {
     this.running = true;
     this.startedAt = Date.now();
     try {
+      if (!this.canCollect()) return;
       await this.maybeDiscover();
       const [{ books, wideBooks }, marks] = await Promise.all([this.fetchBooks(), this.fetchMarks()]);
       const quotes = await this.fetchQuotes(books);
@@ -247,6 +241,7 @@ export class Collector {
       const stale = staleChains(chainTicks, MAX_BLOCK_LAG_MS);
       const live = stale.size ? quotes.filter((q) => !stale.has(q.chain)) : quotes;
       const cells = computeCells(books, live, PAIRS, SIZES_USD, ts, ROUTE_KINDS, marks);
+      if (!this.canCollect()) return;
       this.store.insertTick(books, quotes, cells, chainTicks, marks);
       // events first: an event opening this tick mutes this tick's episode alerts
       const { eligible, events } = signalCells(cells);
@@ -261,7 +256,6 @@ export class Collector {
       });
       this.detector.update(eligible, ts);
       this.paper.update(eligible, ts);
-      this.maybePrune();
       const nFlagged = events.length - eligible.length;
       const best = [...bestPerRoute(eligible).values()].sort((a, b) => b.netBps - a.netBps);
       const top = best.slice(0, 3).map((c) => `${c.route} ${c.netBps >= 0 ? "+" : ""}${c.netBps.toFixed(1)}`).join("  ");

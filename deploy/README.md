@@ -7,7 +7,9 @@ One small droplet (1 vCPU / 1 GB is plenty — three calm poll loops, no paid RP
 3. `ssh root@<ip> 'cd /opt/backdraft && docker compose up -d'`
 4. Watchtower keeps it on `ghcr.io/cdrn/backdraft:latest`; push to master = deploy. It cleans up replaced images. Roll back using the commit tag `ghcr.io/cdrn/backdraft:<sha>`. Changes to Compose itself require syncing `docker-compose.yml` and running `docker compose up -d` on the host.
 
-Both services rotate logs at three 10 MB files apiece. Monitor free space on the volume's filesystem, not just database file sizes: SQLite reuses free pages internally, and WAL files and image updates need additional space. Delta and Funding raw history is not automatically expired.
+Both services rotate logs at three 10 MB files apiece. Spread keeps five days of raw data; Delta and Funding keep 30. Expiration runs in batches at whole-hour boundaries. Hourly summaries, opportunity records, events and paper trades do not expire. Back up the volume before upgrading: old raw rows cannot be reconstructed from summaries.
+
+With `TG_BOT_TOKEN` and `TG_CHAT_ID` configured, Backdraft sends Telegram warnings at 85% and 90% disk use. At 95% it pauses collection and pruning on that filesystem; the dashboards remain available. Free space until usage is below 90% to resume automatically. Monitor the actual volume: SQLite reuses pages internally, and WAL files and image updates need additional space. To shrink the files, stop the writers, checkpoint WAL, back up the databases, and use `VACUUM INTO` on a filesystem with space for the new copy. Verify integrity and retained history before replacing any database. Never delete a live WAL.
 
 Dashboards are bound to 127.0.0.1 on the box. Tunnel: `ssh -L 4750:localhost:4750 -L 4751:localhost:4751 root@<ip>` then open http://localhost:4750 for Spread or http://localhost:4751 for Cycle.
 

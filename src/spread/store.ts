@@ -1,3 +1,4 @@
+import { closeSync, openSync } from "node:fs";
 import Database from "better-sqlite3";
 import { POLL_INTERVAL_MS } from "./config.js";
 import type { Episode } from "./derive/episodes.js";
@@ -17,9 +18,6 @@ export interface RouteAgg {
   currentNetBps: number | null;
 }
 
-// Raw books + raw DEX quotes are the source of truth; cells, episodes and
-// paper entries are derived and can be rebuilt (npm run spread:backfill).
-
 export class Store {
   private db: Database.Database;
   private insBook: Database.Statement;
@@ -33,6 +31,13 @@ export class Store {
   private insEvent: Database.Statement;
   private upEvent: Database.Statement;
   private insEventTick: Database.Statement;
+  private readonly pruneStatements: Database.Statement<[number]>[];
+
+  // A replay has only the retained inputs, never enough to replace live history.
+  static createReplay(path: string): Store {
+    closeSync(openSync(path, "wx"));
+    return new Store(path);
+  }
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -96,6 +101,14 @@ export class Store {
       -- is one sequential pass over cells (once, at the first start).
       CREATE INDEX IF NOT EXISTS idx_cells_flag_ts ON cells(ts) WHERE flag = 1;
       CREATE INDEX IF NOT EXISTS idx_cells_route_size_ts ON cells(route, size, ts);
+      -- Move evidence atomically with deletion, without rescanning old positives
+      -- on each prune. Source ids can be reused after all raw cells expire.
+      CREATE TABLE IF NOT EXISTS cell_opportunities AS SELECT * FROM cells WHERE 0;
+      CREATE TRIGGER IF NOT EXISTS archive_positive_cell BEFORE DELETE ON cells
+      WHEN OLD.flag = 0 AND OLD.net_bps > 0
+      BEGIN
+        INSERT INTO cell_opportunities SELECT * FROM cells WHERE id = OLD.id;
+      END;
       -- Only insertTick publishes live data. A tick without cells/marks
       -- explicitly removes the previous snapshot, even across restarts.
       CREATE TABLE IF NOT EXISTS spread_live (
@@ -143,8 +156,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS paper_above (
         route TEXT PRIMARY KEY
       ) WITHOUT ROWID;
-      -- Market-wide events (derive/events.ts). AUTOINCREMENT so a backfill that
-      -- rebuilds events never reuses an id that event_ticks still points at.
+      -- Market-wide events (derive/events.ts). Never reuse a capture's id.
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         opened_ts INTEGER NOT NULL,
@@ -173,6 +185,13 @@ export class Store {
         PRIMARY KEY (event_id, ts)
       );
     `);
+    this.pruneStatements = ["books", "dex_quotes", "chain_ticks", "perp_marks", "cells"].map((table) =>
+      this.db.prepare<[number]>(
+        `DELETE FROM ${table} WHERE rowid IN (
+           SELECT rowid FROM ${table} INDEXED BY idx_${table}_ts WHERE ts < ? ORDER BY ts LIMIT 10000
+         )`,
+      ),
+    );
     this.setLiveTick = this.db.prepare(`INSERT OR REPLACE INTO spread_live (id, cell_ts, mark_ts) VALUES (1, ?, ?)`);
     this.insBook = this.db.prepare(
       `INSERT INTO books (ts, venue, symbol, bids, asks) VALUES (?, ?, ?, ?, ?)`,
@@ -250,18 +269,6 @@ export class Store {
   }
 
   private static HOUR_MS = 3_600_000;
-  // floor(net_bps) in SQL (CAST truncates toward zero)
-  private static BUCKET_SQL = "CAST(net_bps AS INTEGER) - (net_bps < CAST(net_bps AS INTEGER))";
-
-  rebuildRollups(): void {
-    this.db.exec(`
-      DELETE FROM cell_hour; DELETE FROM cell_hist;
-      INSERT INTO cell_hour SELECT route, size, ts / ${Store.HOUR_MS}, MIN(pair), MIN(kind), COUNT(*), SUM(net_bps > 0), MAX(net_bps)
-        FROM cells WHERE flag = 0 GROUP BY route, size, ts / ${Store.HOUR_MS};
-      INSERT INTO cell_hist SELECT route, size, ts / ${Store.HOUR_MS}, ${Store.BUCKET_SQL}, COUNT(*)
-        FROM cells WHERE flag = 0 GROUP BY route, size, ts / ${Store.HOUR_MS}, ${Store.BUCKET_SQL};
-    `);
-  }
 
   private addCell(c: Cell): void {
     this.insCell.run(c);
@@ -287,10 +294,6 @@ export class Store {
     this.db.transaction(() => {
       for (const c of cells) this.addCell(c);
     })();
-  }
-
-  clearCells(): void {
-    this.db.exec(`DELETE FROM spread_live; DELETE FROM cells; DELETE FROM cell_hour; DELETE FROM cell_hist`);
   }
 
   // ---- raw replay ----
@@ -386,22 +389,13 @@ export class Store {
     return rows.map((r) => this.rowToCell(r));
   }
 
-  // Retention. Freed pages are reused by SQLite; the file never shrinks
-  // without a VACUUM, which needs the new size free on disk.
-  prune(beforeTs: number, rollupBeforeTs: number): { books: number; quotes: number; cells: number } {
-    const h = Math.floor(rollupBeforeTs / Store.HOUR_MS);
-    this.db.prepare(`DELETE FROM cell_hour WHERE hour < ?`).run(h);
-    this.db.prepare(`DELETE FROM cell_hist WHERE hour < ?`).run(h);
-    // events + their raw capture live as long as the rollups
-    this.db.prepare(`DELETE FROM event_ticks WHERE ts < ?`).run(rollupBeforeTs);
-    this.db.prepare(`DELETE FROM events WHERE opened_ts < ? AND closed_ts IS NOT NULL`).run(rollupBeforeTs);
-    this.db.prepare(`DELETE FROM chain_ticks WHERE ts < ?`).run(beforeTs);
-    this.db.prepare(`DELETE FROM perp_marks WHERE ts < ?`).run(beforeTs);
-    return {
-      books: this.db.prepare(`DELETE FROM books WHERE ts < ?`).run(beforeTs).changes,
-      quotes: this.db.prepare(`DELETE FROM dex_quotes WHERE ts < ?`).run(beforeTs).changes,
-      cells: this.db.prepare(`DELETE FROM cells WHERE ts < ?`).run(beforeTs).changes,
-    };
+  // Expire only complete UTC hours older than five days. Each statement
+  // commits one bounded chunk so the storage guard can yield between calls.
+  prune(now: number): number {
+    const cutoff = (Math.floor(now / Store.HOUR_MS) - 5 * 24) * Store.HOUR_MS;
+    let deleted = 0;
+    for (const stmt of this.pruneStatements) deleted += stmt.run(cutoff).changes;
+    return deleted;
   }
 
   // Per-route aggregates at one size over a window, from the hourly rollups.
@@ -595,37 +589,6 @@ export class Store {
       .get(id, afterTs) as { ts: number; payload: string } | undefined;
   }
 
-  // Backfill: drop derived events in the replayed window (older ones can't be
-  // rebuilt — their cells are past raw retention — so they stay).
-  clearEventsSince(ts: number): void {
-    this.db.prepare(`DELETE FROM events WHERE opened_ts >= ?`).run(ts);
-  }
-
-  // Backfill: captures whose event row was rebuilt under a new id get
-  // re-pointed at the rebuilt event that covers them. Returns orphans left.
-  relinkEventTicks(): { relinked: number; orphaned: number[] } {
-    const orphans = this.db
-      .prepare(
-        `SELECT event_id AS id, MIN(ts) AS lo, MAX(ts) AS hi FROM event_ticks
-         WHERE event_id NOT IN (SELECT id FROM events) GROUP BY event_id`,
-      )
-      .all() as { id: number; lo: number; hi: number }[];
-    let relinked = 0;
-    const orphaned: number[] = [];
-    const find = this.db.prepare(
-      `SELECT id FROM events WHERE opened_ts <= ? AND COALESCE(closed_ts, last_ts) >= ? ORDER BY opened_ts DESC LIMIT 1`,
-    );
-    const move = this.db.prepare(`UPDATE OR IGNORE event_ticks SET event_id = ? WHERE event_id = ?`);
-    for (const o of orphans) {
-      const hit = find.get(o.hi, o.lo) as { id: number } | undefined;
-      if (hit) {
-        move.run(hit.id, o.id);
-        relinked++;
-      } else orphaned.push(o.id);
-    }
-    return { relinked, orphaned };
-  }
-
   // ---- episodes ----
 
   private rowToEpisode(r: Record<string, unknown>): Episode {
@@ -688,10 +651,6 @@ export class Store {
 
   closeEpisode(id: number, ts: number): void {
     this.db.prepare(`UPDATE episodes SET closed_ts = ? WHERE id = ?`).run(ts, id);
-  }
-
-  clearEpisodes(): void {
-    this.db.exec(`DELETE FROM episodes`);
   }
 
   // ---- paper ledger ----
@@ -768,12 +727,6 @@ export class Store {
         )
         .all(limit) as Record<string, unknown>[]
     ).map((r) => this.rowToPaper(r));
-  }
-
-  clearPaperEntries(): void {
-    this.db.transaction(() => {
-      this.db.exec(`DELETE FROM paper_above; DELETE FROM paper_entries WHERE reserved_usd IS NOT NULL`);
-    })();
   }
 
   paperStats(sinceTs = 0): PaperStats {

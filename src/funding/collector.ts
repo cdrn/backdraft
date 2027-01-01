@@ -1,4 +1,5 @@
-import { FUNDING_POLL_INTERVAL_MS, SYMBOLS } from "./config.js";
+import { guardStorage } from "../storage.js";
+import { FUNDING_DB_PATH, FUNDING_POLL_INTERVAL_MS, SYMBOLS } from "./config.js";
 import { computeDispersion, injectSpot } from "./derive/dispersion.js";
 import { computeImpact, type BookImpact } from "./derive/impact.js";
 import { PaperLedger } from "./derive/paper.js";
@@ -14,6 +15,7 @@ import { ParadexVenue } from "./venues/paradex.js";
 // that tick (logged) without stalling the others. Raw snapshots persist;
 // the dispersion board is derived and logged.
 export function startCollector(store: Store): void {
+  const canCollect = guardStorage(FUNDING_DB_PATH, now => store.prune(now));
   const venues: FundingVenue[] = [
     new HyperliquidVenue(),
     new DydxVenue(),
@@ -65,21 +67,26 @@ export function startCollector(store: Store): void {
   let startedAt = 0;
   const STALL_MS = FUNDING_POLL_INTERVAL_MS * 3; // self-heal a wedged tick
   const tick = async () => {
+    if (!canCollect()) return;
     if (running) {
       if (Date.now() - startedAt < STALL_MS) return; // previous tick still in flight
       console.warn(`[funding] tick stalled ${Math.round((Date.now() - startedAt) / 1000)}s — forcing reset`);
     }
     running = true;
     startedAt = Date.now();
+    const tickStart = startedAt;
     try {
       const snaps = (await Promise.all(venues.map(pollVenue))).flat();
+      if (tickStart !== startedAt) return;
       if (snaps.length === 0) {
         console.log("[tick] no snapshots");
         return;
       }
       const now = Date.now();
+      if (!canCollect()) return;
       store.insert(snaps);
       const impacts = await collectImpacts(now);
+      if (tickStart !== startedAt || !canCollect()) return;
       if (impacts.length) store.insertImpacts(impacts);
       // inject a synthetic spot leg (0% funding) so the board + ledger can
       // model the spot-hedge (cash-and-carry) trade alongside perp–perp.
@@ -95,7 +102,7 @@ export function startCollector(store: Store): void {
         .join("  |  ");
       console.log(`[tick] ${snaps.length} snaps  top: ${top}`);
     } finally {
-      running = false;
+      if (tickStart === startedAt) running = false;
     }
   };
 

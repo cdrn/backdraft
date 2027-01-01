@@ -34,11 +34,13 @@ test("a crossing survives settlement, missing quotes and restart; replay reprodu
     assert.deepEqual(live.map((e) => e.openedTs), [50, 0]);
     assert.equal(store.paperStats().pending, 0);
 
-    store.clearPaperEntries();
-    const replay = new PaperLedger(store, 5, 10, 10);
+    const output = Store.createReplay(join(dir, "replay.db"));
+    const replay = new PaperLedger(output, 5, 10, 10);
     ticks.forEach((cells, i) => replay.update(cells, i * 10));
+    assert.deepEqual(output.recentPaperEntries(10), live);
+    assert.equal(output.paperStats().pending, 0);
+    store.prune(6 * 86_400_000);
     assert.deepEqual(store.recentPaperEntries(10), live);
-    assert.equal(store.paperStats().pending, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

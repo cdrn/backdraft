@@ -166,28 +166,32 @@ export class PaperLedger {
     const openSymbols = new Set(open.map(p => p.symbol));
     const previous = this.confirmation;
     this.confirmation = new Map();
-    for (const { symbol, perp } of board) {
+    for (const { symbol, perp, holdDays } of board) {
       // A synthetic spot winner must not mask a valid perp pair.
-      if (!perp || openSymbols.has(symbol) || reserved + 2 * this.notional > 10_000) continue;
+      if (!perp || !(perp.netAnnPct > 0)) continue;
       const c = { symbol, ...perp };
       const short = imp(c.shortVenue, c.symbol);
       const long = imp(c.longVenue, c.symbol);
       if (!short?.spreadBps || !long?.spreadBps || short.spreadBps < 0 || long.spreadBps < 0) continue;
       const shortExit = legFillBps(short, c.shortVenue, "buy", this.notional);
       const longExit = legFillBps(long, c.longVenue, "sell", this.notional);
-      if (shortExit.thin || longExit.thin || c.netAnnPct < this.openPct) continue;
+      if (shortExit.thin || longExit.thin) continue;
       const s = snap(c.shortVenue, c.symbol);
       const l = snap(c.longVenue, c.symbol);
       if (!s?.markPx || !l?.markPx) continue;
       // entry fills: sell the short-leg venue, buy the long-leg venue. If
       // either book exists but is too thin to fill the notional, the position
       // isn't actually executable — don't open it.
-      const sellShort = legFillBps(imp(c.shortVenue, c.symbol), c.shortVenue, "sell", this.notional);
-      const buyLong = legFillBps(imp(c.longVenue, c.symbol), c.longVenue, "buy", this.notional);
+      const sellShort = legFillBps(short, c.shortVenue, "sell", this.notional);
+      const buyLong = legFillBps(long, c.longVenue, "buy", this.notional);
       if (sellShort.thin || buyLong.thin) continue;
-      const entryFee = ((sellShort.bps + buyLong.bps) / 10_000) * this.notional;
       const feesBps = sellShort.bps + buyLong.bps + shortExit.bps + longExit.bps;
-      if (c.grossAnnPct * 100 * MIN_HOLD_HOURS / 8760 <= feesBps) continue;
+      const minHoldProfitable = c.grossAnnPct * 100 * MIN_HOLD_HOURS / 8760 > feesBps;
+      // Executable positive carry can still lose at the minimum hold or
+      // miss the ledger's threshold, confirmation, or capital constraints.
+      this.store.recordOpportunity(ts, symbol, perp, this.notional, holdDays, minHoldProfitable);
+      if (!minHoldProfitable || c.netAnnPct < this.openPct ||
+          openSymbols.has(symbol) || reserved + 2 * this.notional > 10_000) continue;
       const key = `${c.symbol}|${c.shortVenue}|${c.longVenue}`;
       const prev = previous.get(key);
       const ticks = prev && ts - prev.ts < FUNDING_POLL_INTERVAL_MS * 1.5 ? prev.ticks + 1 : 1;
@@ -207,7 +211,7 @@ export class PaperLedger {
         lastAccrualTs: ts,
         lastShortAnn: s.annualizedPct,
         lastLongAnn: l.annualizedPct,
-        feePaid: entryFee,
+        feePaid: ((sellShort.bps + buyLong.bps) / 10_000) * this.notional,
       });
       openSymbols.add(c.symbol);
       reserved += 2 * this.notional;

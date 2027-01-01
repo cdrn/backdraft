@@ -1,8 +1,7 @@
-// Rebuild cells, episodes and the paper ledger from the raw books + DEX
-// quotes. Run after changing fee tiers, gas, sizes, thresholds or latency —
-// the raw tables are the source of truth, everything else is derived.
+// Replay retained inputs with new costs or thresholds into a fresh database.
+// Production rollups, paper trades and event captures are never replaced.
 //
-//   npm run spread:backfill
+//   npm run spread:backfill -- new-output.db
 
 import "dotenv/config";
 import {
@@ -26,27 +25,21 @@ import { PaperLedger } from "./derive/paper.js";
 import { computeCells, signalCells, staleChains } from "./derive/spreads.js";
 import { Store } from "./store.js";
 
-const store = new Store(DB_PATH);
-store.clearCells();
-store.clearEpisodes();
-store.clearPaperEntries();
+const output = process.argv[2];
+if (!output) throw new Error("Usage: npm run spread:backfill -- new-output.db");
+const source = new Store(DB_PATH);
+const store = Store.createReplay(output);
 const detector = new EpisodeDetector(store, EPISODE_OPEN_BPS, EPISODE_CLOSE_BPS);
-// Events are rebuilt from the replayed cells, but only inside the replay
-// window: older events' cells are past raw retention and can't be redone.
-// Their raw tick capture (event_ticks) can't be recreated retroactively at
-// all — it only exists for events the live collector saw — so it is never
-// deleted here; captures are re-pointed at the rebuilt event covering them.
 const events = new EventDetector(store, { bps: EVENT_BPS, holdMs: EVENT_HOLD_MS, maxMs: EVENT_MAX_MS });
 const paper = new PaperLedger(store, EPISODE_OPEN_BPS, LATENCY_MS, POLL_INTERVAL_MS * 3);
 
 // One tick at a time (the raw tables are far bigger than the box's RAM).
 const bookHistory = new BookHistory();
-const buckets = store.tickBuckets(POLL_INTERVAL_MS);
-if (buckets.length) store.clearEventsSince(buckets[0] * POLL_INTERVAL_MS - POLL_INTERVAL_MS / 2);
+const buckets = source.tickBuckets(POLL_INTERVAL_MS);
 let n = 0;
 for (const b of buckets) {
   const ts = b * POLL_INTERVAL_MS;
-  const t = store.rawBetween(ts - POLL_INTERVAL_MS / 2, ts + POLL_INTERVAL_MS / 2);
+  const t = source.rawBetween(ts - POLL_INTERVAL_MS / 2, ts + POLL_INTERVAL_MS / 2);
   const stale = staleChains(t.chainTicks, MAX_BLOCK_LAG_MS);
   const live = stale.size ? t.quotes.filter((q) => !stale.has(q.chain)) : t.quotes;
   const books = t.books.filter((book) => bookHistory.accept(book, ts));
@@ -60,8 +53,6 @@ for (const b of buckets) {
   if (n % 1000 === 0) console.log(`  ${n}/${buckets.length} ticks`);
 }
 
-const link = store.relinkEventTicks();
-console.log(`events: ${link.relinked} captures re-linked${link.orphaned.length ? `, orphaned (no rebuilt event covers them, still at /api/events/<id>/ticks): ${link.orphaned.join(",")}` : ""}`);
 for (const ev of store.recentEvents(50)) {
   console.log(
     `  event #${ev.id}  ${new Date(ev.openedTs).toISOString()}  ${((ev.lastTs - ev.openedTs) / 1000).toFixed(0)}s  peak ${ev.peakRoute} ${ev.peakBps.toFixed(1)}bps @ $${ev.peakSize.toLocaleString()}  ${ev.routes.length} routes  ${ev.nFlagged} flagged  ${ev.nTicks ?? 0} ticks${ev.closedTs ? "" : "  [OPEN]"}`,

@@ -1,5 +1,6 @@
 import type { Episode } from "./derive/episodes.js";
 import type { SpreadEvent } from "./derive/events.js";
+import { Telegram } from "../telegram.js";
 
 const fmtSize = (s: number) => (s >= 1e6 ? `$${s / 1e6}M` : `$${s / 1e3}k`);
 const fmtBps = (b: number) => `${b >= 0 ? "+" : ""}${b.toFixed(0)}`;
@@ -8,37 +9,12 @@ const fmtDur = (ms: number) => {
   return sec >= 120 ? `${(sec / 60).toFixed(1)} min` : `${sec}s`;
 };
 
-// Same bot/chat as the other seismographs (TG_BOT_TOKEN / TG_CHAT_ID).
-export class SpreadAlert {
-  private botToken = process.env.TG_BOT_TOKEN || "";
-  private chatId = process.env.TG_CHAT_ID || "";
+export class SpreadAlert extends Telegram {
   // True while a market-wide event is open: per-episode alerts flood during a
   // crash (dozens of routes flapping), the event open/close replaces them.
   suppressed = false;
   // episodes whose open was swallowed; their close is swallowed too
   private quiet = new Set<number>();
-
-  get enabled(): boolean {
-    return this.botToken !== "" && this.chatId !== "";
-  }
-
-  private async send(text: string) {
-    if (!this.enabled) return;
-    try {
-      await fetch(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: this.chatId,
-          text,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-        }),
-      });
-    } catch (err) {
-      console.error("[spread:telegram] failed:", err);
-    }
-  }
 
   async alertOpen(ep: Episode) {
     if (this.suppressed) {

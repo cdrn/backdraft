@@ -1,4 +1,6 @@
 import Database from "better-sqlite3";
+import { HOUR_MS, hourlyRetention } from "../hourly.js";
+import type { Strategy } from "./derive/dispersion.js";
 import type { BookImpact } from "./derive/impact.js";
 import type { PaperPosition, PaperStats } from "./derive/paper.js";
 import type { FundingSnapshot } from "./types.js";
@@ -9,6 +11,8 @@ import type { FundingSnapshot } from "./types.js";
 export class Store {
   private db: Database.Database;
   private insertStmt: Database.Statement;
+  private opportunity: Database.Statement;
+  readonly prune: (now: number) => number;
 
   constructor(path: string) {
     this.db = new Database(path);
@@ -63,6 +67,29 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_impact_ts ON book_impacts(ts);
       CREATE INDEX IF NOT EXISTS idx_impact_vs_ts ON book_impacts(venue, symbol, ts);
+      CREATE TABLE IF NOT EXISTS opportunity_hour (
+        hour INTEGER NOT NULL, symbol TEXT NOT NULL,
+        short_venue TEXT NOT NULL, long_venue TEXT NOT NULL, notional REAL NOT NULL,
+        peak_ts INTEGER NOT NULL, short_ann REAL NOT NULL, long_ann REAL NOT NULL,
+        gross_ann REAL NOT NULL, fee_ann REAL NOT NULL, net_ann REAL NOT NULL,
+        hold_days REAL NOT NULL, min_hold_profitable INTEGER NOT NULL,
+        PRIMARY KEY (hour, symbol, short_venue, long_venue, notional)
+      ) WITHOUT ROWID;
+    `);
+    const expireFunding = hourlyRetention(this.db, "funding_snapshots", "funding_hour", {
+      venue: "TEXT", symbol: "TEXT", interval_hours: "REAL",
+    }, ["funding_rate", "annualized_pct", "mark_px"]);
+    const expireImpact = hourlyRetention(this.db, "book_impacts", "impact_hour", {
+      venue: "TEXT", symbol: "TEXT",
+    }, ["mid_px", "spread_bps", "buy_1k", "buy_10k", "buy_100k", "sell_1k", "sell_10k", "sell_100k"]);
+    this.prune = this.db.transaction((now: number) => expireFunding(now) + expireImpact(now)).immediate;
+    this.opportunity = this.db.prepare(`
+      INSERT INTO opportunity_hour VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET
+        peak_ts = excluded.peak_ts, short_ann = excluded.short_ann, long_ann = excluded.long_ann,
+        gross_ann = excluded.gross_ann, fee_ann = excluded.fee_ann, net_ann = excluded.net_ann,
+        hold_days = excluded.hold_days, min_hold_profitable = excluded.min_hold_profitable
+      WHERE excluded.net_ann > net_ann
     `);
     this.insertStmt = this.db.prepare(`
       INSERT INTO funding_snapshots
@@ -104,6 +131,16 @@ export class Store {
          FROM funding_snapshots WHERE ts >= ? ORDER BY ts ASC`,
       )
       .all(Date.now() - minutes * 60_000) as FundingSnapshot[];
+  }
+
+  recordOpportunity(
+    ts: number, symbol: string, trade: Strategy, notional: number, holdDays: number, minHoldProfitable: boolean,
+  ): void {
+    this.opportunity.run(
+      Math.floor(ts / HOUR_MS), symbol, trade.shortVenue, trade.longVenue, notional, ts,
+      trade.shortAnnPct, trade.longAnnPct, trade.grossAnnPct, trade.feeAnnPct, trade.netAnnPct,
+      holdDays, Number(minHoldProfitable),
+    );
   }
 
   // ---- paper ledger ----
